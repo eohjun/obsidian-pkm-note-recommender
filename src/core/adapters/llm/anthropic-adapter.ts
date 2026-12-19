@@ -25,7 +25,8 @@ import type {
 import { BaseProvider } from './base-provider.js';
 import { normalizeError } from '../../domain/errors/index.js';
 import { executeWithRetry } from '../../application/services/retry-service.js';
-import { buildAnthropicBody, parseAnthropicResponse } from 'obsidian-llm-shared';
+import { DEFAULT_COMPLETION_MODELS } from '../../domain/constants/model-configs.js';
+import { AI_PROVIDERS, getAnthropicHeaders, buildAnthropicBody, parseAnthropicResponse } from 'obsidian-llm-shared';
 
 /**
  * Voyage AI model configurations
@@ -38,7 +39,7 @@ const VOYAGE_MODELS = {
 
 const DEFAULT_MODEL = 'voyage-3-lite';
 const DEFAULT_BASE_URL = 'https://api.voyageai.com/v1';
-const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1';
+const ANTHROPIC_API_URL = AI_PROVIDERS.claude.endpoint;
 
 /**
  * Voyage AI API response types
@@ -63,10 +64,11 @@ export class AnthropicAdapter extends BaseProvider {
   readonly providerType: LLMProviderType = 'anthropic';
 
   constructor(config: LLMProviderConfig) {
-    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, 'claude-haiku-4-5');
+    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_COMPLETION_MODELS.anthropic);
   }
 
   isConfigured(): boolean {
+    if (this.apiKey.startsWith('sk-ant-')) return true;
     // Voyage AI keys typically start with 'pa-' or contain 'voyage'
     return Boolean(
       this.apiKey && (this.apiKey.startsWith('pa-') || this.apiKey.includes('voyage')),
@@ -79,6 +81,15 @@ export class AnthropicAdapter extends BaseProvider {
 
   async validateApiKey(): Promise<boolean> {
     try {
+      if (this.apiKey.startsWith('sk-ant-')) {
+        const response = await requestUrl({
+          url: `${ANTHROPIC_API_URL}/models`,
+          method: 'GET',
+          headers: getAnthropicHeaders(this.apiKey),
+          throw: false,
+        });
+        return response.status === 200 && Array.isArray(response.json?.data);
+      }
       // Make a minimal embedding request to validate the key
       await this.makeVoyageRequest('/embeddings', {
         model: this.defaultModel,
@@ -156,6 +167,9 @@ export class AnthropicAdapter extends BaseProvider {
    * Make Voyage AI API request with retry
    */
   private async makeVoyageRequest<T>(endpoint: string, body: unknown): Promise<T> {
+    if (this.apiKey.startsWith('sk-ant-')) {
+      throw new Error('Voyage embeddings require a separate Voyage key.');
+    }
     const url = `${this.baseUrl}${endpoint}`;
 
     const operation = async (): Promise<T> => {
@@ -199,11 +213,7 @@ export class AnthropicAdapter extends BaseProvider {
       const options: RequestUrlParam = {
         url,
         method: 'POST',
-        headers: {
-          'x-api-key': this.apiKey,
-          'anthropic-version': '2023-06-01',
-          'Content-Type': 'application/json',
-        },
+        headers: getAnthropicHeaders(this.apiKey),
         body: JSON.stringify(body),
         throw: false,
       };

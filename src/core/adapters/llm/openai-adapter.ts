@@ -18,7 +18,8 @@ import type {
   TextCompletionResponse,
 } from '../../domain/interfaces/llm-provider.interface.js';
 import { BaseProvider } from './base-provider.js';
-import { buildOpenAIBody, parseOpenAIResponse } from 'obsidian-llm-shared';
+import { DEFAULT_COMPLETION_MODELS } from '../../domain/constants/model-configs.js';
+import { AI_PROVIDERS, getOpenAIHeaders, buildOpenAIBody, parseOpenAIResponse } from 'obsidian-llm-shared';
 
 /**
  * OpenAI model configurations
@@ -30,7 +31,7 @@ const OPENAI_MODELS = {
 } as const;
 
 const DEFAULT_MODEL = 'text-embedding-3-small';
-const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
+const DEFAULT_BASE_URL = AI_PROVIDERS.openai.endpoint;
 
 /**
  * OpenAI API response types
@@ -54,7 +55,11 @@ export class OpenAIAdapter extends BaseProvider {
   readonly providerType: LLMProviderType = 'openai';
 
   constructor(config: LLMProviderConfig) {
-    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, 'gpt-5.4-nano');
+    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_COMPLETION_MODELS.openai);
+  }
+
+  protected getAuthHeaders(): Record<string, string> {
+    return getOpenAIHeaders(this.apiKey);
   }
 
   isConfigured(): boolean {

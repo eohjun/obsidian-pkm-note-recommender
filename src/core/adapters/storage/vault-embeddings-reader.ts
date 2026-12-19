@@ -240,7 +240,7 @@ export class VaultEmbeddingsReader implements IEmbeddingStore {
     const storageSize = this.estimateStorageSize();
 
     return {
-      totalEmbeddings: this.cache.size,
+      totalEmbeddings: index ? Object.keys(index.notes).length : 0,
       lastUpdated: index?.lastUpdated ? new Date(index.lastUpdated) : null,
       storageSize,
     };
@@ -301,7 +301,11 @@ export class VaultEmbeddingsReader implements IEmbeddingStore {
     }
 
     try {
-      return JSON.parse(content) as VaultEmbeddingIndex;
+      const index = JSON.parse(content) as VaultEmbeddingIndex;
+      if (!index?.notes || typeof index.notes !== 'object' || Array.isArray(index.notes)) {
+        return null;
+      }
+      return index;
     } catch {
       console.error('VaultEmbeddingsReader: Failed to parse index.json');
       return null;
@@ -358,22 +362,9 @@ export class VaultEmbeddingsReader implements IEmbeddingStore {
     return size;
   }
 
-  /**
-   * Check if Vault Embeddings data is available
-   * Uses adapter.exists() for Git sync compatibility
-   */
-  async isAvailable(): Promise<boolean> {
-    const indexPath = this.getIndexPath();
-    const file = this.app.vault.getAbstractFileByPath(indexPath);
-    if (file instanceof TFile) {
-      return true;
-    }
-    // Check via adapter for sync scenarios
-    try {
-      return await this.app.vault.adapter.exists(indexPath);
-    } catch {
-      return false;
-    }
+  // Only a parsed index is usable. loadIndex already checks the adapter fallback.
+  isAvailable(): boolean {
+    return this.indexCache !== null;
   }
 
   /**

@@ -50,11 +50,11 @@ export const LLM_PROVIDERS: Record<
     docsUrl: 'https://aistudio.google.com/apikey',
   },
   anthropic: {
-    name: 'Anthropic (Voyage AI)',
-    description: 'High-quality embeddings via Voyage AI',
-    keyPrefix: 'pa-',
-    keyPlaceholder: 'pa-... (Voyage AI key)',
-    docsUrl: 'https://www.voyageai.com/',
+    name: 'Anthropic Claude',
+    description: 'Claude completions for connection reasons',
+    keyPrefix: 'sk-ant-',
+    keyPlaceholder: 'sk-ant-...',
+    docsUrl: 'https://console.anthropic.com/settings/keys',
   },
 };
 
@@ -108,7 +108,7 @@ export function validateApiKeyFormat(
     case 'gemini':
       return apiKey.startsWith('AIza');
     case 'anthropic':
-      return apiKey.startsWith('pa-') || apiKey.includes('voyage');
+      return apiKey.startsWith(LLM_PROVIDERS.anthropic.keyPrefix);
     default:
       return false;
   }

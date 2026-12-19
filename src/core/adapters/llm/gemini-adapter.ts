@@ -23,7 +23,8 @@ import type {
 import { BaseProvider } from './base-provider.js';
 import { normalizeError } from '../../domain/errors/index.js';
 import { executeWithRetry } from '../../application/services/retry-service.js';
-import { buildGeminiBody, parseGeminiResponse } from 'obsidian-llm-shared';
+import { DEFAULT_COMPLETION_MODELS } from '../../domain/constants/model-configs.js';
+import { AI_PROVIDERS, getGeminiGenerateUrl, buildGeminiBody, parseGeminiResponse } from 'obsidian-llm-shared';
 
 /**
  * Gemini model configurations
@@ -34,7 +35,7 @@ const GEMINI_MODELS = {
 } as const;
 
 const DEFAULT_MODEL = 'text-embedding-004';
-const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_BASE_URL = AI_PROVIDERS.gemini.endpoint;
 
 /**
  * Gemini API response types
@@ -58,7 +59,7 @@ export class GeminiAdapter extends BaseProvider {
   readonly providerType: LLMProviderType = 'gemini';
 
   constructor(config: LLMProviderConfig) {
-    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, 'gemini-2.5-flash');
+    super(config, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_COMPLETION_MODELS.gemini);
   }
 
   isConfigured(): boolean {
@@ -83,7 +84,7 @@ export class GeminiAdapter extends BaseProvider {
     const model = request.model ?? this.defaultModel;
 
     const response = await this.makeGeminiRequest<GeminiEmbeddingResponse>(
-      `models/${model}:embedContent`,
+      `${this.baseUrl}/models/${model}:embedContent?key=${this.apiKey}`,
       {
         content: {
           parts: [{ text: request.text }],
@@ -109,7 +110,7 @@ export class GeminiAdapter extends BaseProvider {
     }));
 
     const response = await this.makeGeminiRequest<GeminiBatchEmbeddingResponse>(
-      `models/${model}:batchEmbedContents`,
+      `${this.baseUrl}/models/${model}:batchEmbedContents?key=${this.apiKey}`,
       { requests },
     );
 
@@ -129,7 +130,7 @@ export class GeminiAdapter extends BaseProvider {
     });
 
     const json = await this.makeGeminiRequest<Record<string, unknown>>(
-      `models/${model}:generateContent`,
+      getGeminiGenerateUrl(model, this.apiKey, this.baseUrl),
       body,
     );
     const result = parseGeminiResponse(json);
@@ -145,9 +146,7 @@ export class GeminiAdapter extends BaseProvider {
   /**
    * Make Gemini API request (API key in URL, not header)
    */
-  private async makeGeminiRequest<T>(endpoint: string, body: unknown): Promise<T> {
-    const url = `${this.baseUrl}/${endpoint}?key=${this.apiKey}`;
-
+  private async makeGeminiRequest<T>(url: string, body: unknown): Promise<T> {
     const operation = async (): Promise<T> => {
       const options: RequestUrlParam = {
         url,

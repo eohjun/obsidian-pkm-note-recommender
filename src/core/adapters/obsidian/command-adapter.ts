@@ -10,7 +10,7 @@
  * - Handles command context extraction from Obsidian workspace
  */
 
-import type { App, Plugin, TFile } from 'obsidian';
+import { MarkdownView, type App, type Plugin, type TFile } from 'obsidian';
 import type {
   IPluginCommand,
   CommandContext,
@@ -142,20 +142,7 @@ export class CommandAdapter implements ICommandRegistry {
    * Get the currently selected text from the active editor
    */
   private getActiveSelection(): string | undefined {
-    // Get active view's editor selection
-    const activeView = this.app.workspace.getActiveViewOfType(
-      // MarkdownView is not available in type declarations, so we use any
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (this.app as any).workspace.constructor.MarkdownView,
-    );
-
-    if (activeView && 'editor' in activeView) {
-      const editor = (activeView as { editor: { getSelection: () => string } })
-        .editor;
-      const selection = editor.getSelection();
-      return selection || undefined;
-    }
-
-    return undefined;
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    return view?.editor.getSelection() || undefined;
   }
 }

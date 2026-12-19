@@ -91,8 +91,18 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.settings = this.settingsAdapter.getSettings();
 
     this.settingsAdapter.onChange(async () => {
-      this.settings = this.settingsAdapter.getSettings();
-      await this.reinitializeEmbeddingService();
+      const wasEnabled = this.settings.useSemanticSimilarity;
+      // Existing sidebar views retain this object.
+      Object.assign(this.settings, this.settingsAdapter.getSettings());
+      this.updateConnectionProvider();
+      if (wasEnabled !== this.settings.useSemanticSimilarity) {
+        await this.reinitializeEmbeddingService();
+      } else {
+        this.vaultEmbeddingService?.setConfig({
+          similarityThreshold: this.settings.llm.semanticThreshold,
+          maxRecommendations: this.settings.maxRecommendations,
+        });
+      }
     });
   }
 
@@ -143,13 +153,15 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
 
     try {
       // Use shared Vault Embeddings data (from 09_Embedded/ folder)
-      this.vaultEmbeddingsReader = new VaultEmbeddingsReader(this.app, {
+      const reader = new VaultEmbeddingsReader(this.app, {
         storagePath: '09_Embedded',
         embeddingsFolder: 'embeddings',
       });
-      await this.vaultEmbeddingsReader.initialize();
+      this.vaultEmbeddingsReader = reader;
+      await reader.initialize();
+      if (this.vaultEmbeddingsReader !== reader) return;
 
-      if (!this.vaultEmbeddingsReader.isAvailable()) {
+      if (!reader.isAvailable()) {
         console.warn('Vault Embeddings not available. Install Vault Embeddings plugin and run "Embed All Notes".');
         new Notice('PKM Recommender: Vault Embeddings not available. Install and run "Embed All Notes" for semantic recommendations.');
         return;
@@ -179,21 +191,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.connectionReasonService = new ConnectionReasonService();
     await this.connectionReasonService.loadCache(this);
 
-    // Set LLM provider if configured
-    const apiKey = this.getApiKeyForProvider();
-    if (apiKey && this.settings.useSemanticSimilarity) {
-      try {
-        const selectedModel = this.settings.llm.completionModels?.[this.settings.llm.provider];
-        const provider = createLLMProvider(this.settings.llm.provider, {
-          apiKey,
-          completionModel: selectedModel,
-        });
-        this.connectionReasonService.setProvider(provider);
-        console.info(`ConnectionReasonService initialized with ${this.settings.llm.provider}/${selectedModel ?? 'default'}`);
-      } catch (error) {
-        console.error('Failed to initialize ConnectionReasonService LLM provider:', error);
-      }
-    }
+    this.updateConnectionProvider();
 
     // Initialize AddConnectionUseCase
     this.addConnectionUseCase = new AddConnectionUseCase(this.app);
@@ -221,8 +219,9 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.vaultEmbeddingsReader = null;
     this.recommendNotesUseCase.setEmbeddingService(null);
     await this.initializeEmbeddingService();
+  }
 
-    // Also reinitialize connection reason service's LLM provider
+  private updateConnectionProvider(): void {
     const apiKey = this.getApiKeyForProvider();
     if (apiKey && this.settings.useSemanticSimilarity) {
       try {
@@ -268,6 +267,11 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   }
 
   private async refreshEmbeddings(): Promise<void> {
+    if (!this.vaultEmbeddingService && this.settings.useSemanticSimilarity) {
+      await this.initializeEmbeddingService();
+      if (this.vaultEmbeddingService) await this.showEmbeddingStats();
+      return;
+    }
     if (!this.vaultEmbeddingService) {
       new Notice('Vault Embeddings not available. Install Vault Embeddings plugin first.');
       return;
@@ -276,7 +280,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     try {
       await this.vaultEmbeddingService.refresh();
       const stats = await this.vaultEmbeddingService.getStats();
-      new Notice(`Embeddings refreshed: ${stats.totalEmbeddings} embeddings loaded`);
+      new Notice(`Embeddings refreshed: ${stats.totalEmbeddings} embeddings indexed`);
     } catch (error) {
       console.error('Failed to refresh embeddings:', error);
       new Notice(`Failed to refresh embeddings: ${(error as Error).message}`);
@@ -296,7 +300,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
         `Source: ${stats.provider}\n` +
         `Model: ${stats.model}\n` +
         `Total embeddings: ${stats.totalEmbeddings}\n` +
-        `Storage size: ${(stats.storageSize / 1024).toFixed(1)}KB`,
+        `Cached size: ${(stats.storageSize / 1024).toFixed(1)}KB`,
       );
     } catch (error) {
       console.error('Failed to get embedding stats:', error);

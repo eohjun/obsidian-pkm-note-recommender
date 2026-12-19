@@ -13,7 +13,7 @@
 import { PluginSettingTab, Setting, type App, type Plugin, Notice } from 'obsidian';
 import type { LLMProviderType } from '../../domain/interfaces/llm-provider.interface.js';
 import { LLM_PROVIDERS, validateApiKeyFormat } from '../llm/index.js';
-import { getCompletionModelsByProvider } from '../../domain/constants/model-configs.js';
+import { DEFAULT_COMPLETION_MODELS, getCompletionModelsByProvider } from '../../domain/constants/model-configs.js';
 
 /**
  * LLM Provider settings
@@ -28,7 +28,7 @@ export interface LLMSettings {
   openaiApiKey: string;
   /** Google Gemini API key */
   geminiApiKey: string;
-  /** Anthropic (Voyage AI) API key */
+  /** Anthropic Claude API key */
   anthropicApiKey: string;
   /** Minimum similarity threshold for semantic recommendations */
   semanticThreshold: number;
@@ -71,11 +71,7 @@ export const DEFAULT_LLM_SETTINGS: LLMSettings = {
   geminiApiKey: '',
   anthropicApiKey: '',
   semanticThreshold: 0.5,
-  completionModels: {
-    openai: 'gpt-5.4-nano',
-    gemini: 'gemini-2.5-flash',
-    anthropic: 'claude-haiku-4-5',
-  },
+  completionModels: { ...DEFAULT_COMPLETION_MODELS },
 };
 
 /**
@@ -174,6 +170,7 @@ export class SettingsAdapter implements ISettingsAdapter {
   async resetToDefaults(): Promise<void> {
     this.settings = { ...DEFAULT_SETTINGS };
     await this.plugin.saveData(this.settings);
+    await this.onChangeCallback?.();
   }
 }
 
@@ -322,7 +319,7 @@ export class PKMSettingTab extends PluginSettingTab {
         dropdown
           .addOption('openai', 'OpenAI (recommended)')
           .addOption('gemini', 'Google Gemini')
-          .addOption('anthropic', 'Anthropic (Voyage AI)')
+          .addOption('anthropic', 'Anthropic Claude')
           .setValue(settings.llm.provider)
           .onChange(async (value) => {
             const current = this.settingsAdapter.getSettings();

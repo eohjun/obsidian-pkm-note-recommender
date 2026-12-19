@@ -6,6 +6,7 @@
  */
 
 import {
+  AI_PROVIDERS,
   type ModelConfig,
   getModelsByProvider,
   getModelConfig,
@@ -24,4 +25,11 @@ export {
   isReasoningModel,
   getEffectiveMaxTokens,
   getThinkingConfig,
+};
+
+// Keep the plugin's existing Flash preference for connection reasons.
+export const DEFAULT_COMPLETION_MODELS = {
+  openai: AI_PROVIDERS.openai.defaultModel,
+  gemini: 'gemini-2.5-flash',
+  anthropic: AI_PROVIDERS.claude.defaultModel,
 };
