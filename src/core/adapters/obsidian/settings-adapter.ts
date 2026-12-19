@@ -12,6 +12,7 @@
 
 import { PluginSettingTab, Setting, type App, type Plugin, Notice } from 'obsidian';
 import type { LLMProviderType } from '../../domain/interfaces/llm-provider.interface.js';
+import { migrateModelId } from 'obsidian-llm-shared';
 import { LLM_PROVIDERS, validateApiKeyFormat } from '../llm/index.js';
 import { DEFAULT_COMPLETION_MODELS, getCompletionModelsByProvider } from '../../domain/constants/model-configs.js';
 
@@ -131,6 +132,18 @@ export class SettingsAdapter implements ISettingsAdapter {
   async loadSettings(): Promise<void> {
     const data = await this.plugin.loadData();
     if (data) {
+      let changed = false;
+      const models = data.llm?.completionModels;
+      for (const provider of ['openai', 'gemini', 'anthropic'] as const) {
+        const saved = models?.[provider];
+        if (!saved) continue;
+        const model = migrateModelId(provider, saved);
+        if (model !== saved) {
+          models[provider] = model;
+          changed = true;
+        }
+      }
+      if (changed) await this.plugin.saveData(data);
       this.settings = {
         ...DEFAULT_SETTINGS,
         ...data,
@@ -332,12 +345,15 @@ export class PKMSettingTab extends PluginSettingTab {
 
     // Completion model selection
     const completionModels = getCompletionModelsByProvider(settings.llm.provider);
-    const selectedModel = settings.llm.completionModels[settings.llm.provider] ?? completionModels[0]?.id ?? '';
+    const selectedModel = settings.llm.completionModels[settings.llm.provider] ?? DEFAULT_COMPLETION_MODELS[settings.llm.provider];
 
     new Setting(containerEl)
       .setName('Completion Model')
       .setDesc('Model used for generating connection reasons. Reasoning models auto-adjust token budgets.')
       .addDropdown((dropdown) => {
+        if (selectedModel && !completionModels.some(model => model.id === selectedModel)) {
+          dropdown.addOption(selectedModel, selectedModel + ' (custom)');
+        }
         for (const model of completionModels) {
           const label = model.deprecated
             ? `${model.displayName} (deprecated)`

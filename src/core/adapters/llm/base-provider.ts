@@ -8,6 +8,7 @@
  * - Retry integration
  */
 
+import { migrateModelId, calculateCost, getModelConfig, type LLMCompletionResponse } from 'obsidian-llm-shared';
 import { requestUrl, type RequestUrlParam } from 'obsidian';
 import type {
   ILLMProvider,
@@ -73,6 +74,19 @@ export abstract class BaseProvider implements ILLMProvider {
     this.defaultModel = config.defaultModel ?? defaultModelName;
     this.completionModel = config.completionModel ?? defaultCompletionModel;
     this.retryOptions = LLM_RETRY_OPTIONS;
+  }
+
+  protected completionResponse(result: LLMCompletionResponse): TextCompletionResponse {
+    if (!result.success) throw new Error(result.error || 'Incomplete completion');
+    const model = migrateModelId(this.providerType, this.completionModel);
+    const { inputTokens, outputTokens, totalTokens } = result.usage;
+    return {
+      model,
+      text: result.text,
+      tokenCount: totalTokens,
+      cost: getModelConfig(model) && (inputTokens || outputTokens)
+        ? calculateCost(model, inputTokens, outputTokens) : undefined,
+    };
   }
 
   /**

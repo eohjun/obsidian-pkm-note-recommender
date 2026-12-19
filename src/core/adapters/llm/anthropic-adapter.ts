@@ -154,13 +154,7 @@ export class AnthropicAdapter extends BaseProvider {
 
     const json = await this.makeClaudeRequest<Record<string, unknown>>('/messages', body);
     const result = parseAnthropicResponse(json);
-    if (!result.success) throw new Error(result.error || 'Anthropic API error');
-
-    return {
-      text: result.text,
-      model,
-      tokenCount: result.usage.totalTokens,
-    };
+    return this.completionResponse(result);
   }
 
   /**

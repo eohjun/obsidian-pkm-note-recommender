@@ -4,7 +4,7 @@
  * Implements ILLMProvider for Google's Gemini embedding API.
  * Extends BaseProvider for common functionality.
  *
- * Note: Gemini uses API key in URL query parameter, not Authorization header.
+ * Authenticate both embedding and completion requests with the Gemini header.
  *
  * 수정: 인라인 빌드 → buildGeminiBody/parseGeminiResponse 전환
  */
@@ -24,7 +24,7 @@ import { BaseProvider } from './base-provider.js';
 import { normalizeError } from '../../domain/errors/index.js';
 import { executeWithRetry } from '../../application/services/retry-service.js';
 import { DEFAULT_COMPLETION_MODELS } from '../../domain/constants/model-configs.js';
-import { AI_PROVIDERS, getGeminiGenerateUrl, buildGeminiBody, parseGeminiResponse } from 'obsidian-llm-shared';
+import { AI_PROVIDERS, getGeminiGenerateUrl, getGeminiHeaders, buildGeminiBody, parseGeminiResponse } from 'obsidian-llm-shared';
 
 /**
  * Gemini model configurations
@@ -63,7 +63,7 @@ export class GeminiAdapter extends BaseProvider {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.apiKey && this.apiKey.startsWith('AIza'));
+    return Boolean(this.apiKey.trim());
   }
 
   getAvailableModels(): string[] {
@@ -72,9 +72,9 @@ export class GeminiAdapter extends BaseProvider {
 
   async validateApiKey(): Promise<boolean> {
     try {
-      const url = `${this.baseUrl}/models?key=${this.apiKey}`;
-      const response = await requestUrl({ url, method: 'GET', throw: false });
-      return response.status === 200;
+      const url = `${this.baseUrl}/models`;
+      const response = await requestUrl({ url, method: 'GET', headers: getGeminiHeaders(this.apiKey), throw: false });
+      return response.status === 200 && Array.isArray(response.json?.models);
     } catch {
       return false;
     }
@@ -84,7 +84,7 @@ export class GeminiAdapter extends BaseProvider {
     const model = request.model ?? this.defaultModel;
 
     const response = await this.makeGeminiRequest<GeminiEmbeddingResponse>(
-      `${this.baseUrl}/models/${model}:embedContent?key=${this.apiKey}`,
+      `${this.baseUrl}/models/${model}:embedContent`,
       {
         content: {
           parts: [{ text: request.text }],
@@ -110,7 +110,7 @@ export class GeminiAdapter extends BaseProvider {
     }));
 
     const response = await this.makeGeminiRequest<GeminiBatchEmbeddingResponse>(
-      `${this.baseUrl}/models/${model}:batchEmbedContents?key=${this.apiKey}`,
+      `${this.baseUrl}/models/${model}:batchEmbedContents`,
       { requests },
     );
 
@@ -130,30 +130,22 @@ export class GeminiAdapter extends BaseProvider {
     });
 
     const json = await this.makeGeminiRequest<Record<string, unknown>>(
-      getGeminiGenerateUrl(model, this.apiKey, this.baseUrl),
+      getGeminiGenerateUrl(model, undefined, this.baseUrl),
       body,
     );
     const result = parseGeminiResponse(json);
-    if (!result.success) throw new Error(result.error || 'Gemini API error');
-
-    return {
-      text: result.text,
-      model,
-      tokenCount: result.usage.totalTokens,
-    };
+    return this.completionResponse(result);
   }
 
   /**
-   * Make Gemini API request (API key in URL, not header)
+   * Make a Gemini API request
    */
   private async makeGeminiRequest<T>(url: string, body: unknown): Promise<T> {
     const operation = async (): Promise<T> => {
       const options: RequestUrlParam = {
         url,
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: getGeminiHeaders(this.apiKey),
         body: JSON.stringify(body),
         throw: false,
       };

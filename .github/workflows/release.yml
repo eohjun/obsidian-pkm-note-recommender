@@ -9,29 +9,40 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Verify tag, versions and reviewed root files
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const manifest = require('./manifest.json');
+          const lock = require('./package-lock.json');
+          const version = manifest.version;
+          assert.match(version, /^\d+\.\d+\.\d+$/);
+          assert.ok([version, 'v' + version].includes(process.env.GITHUB_REF_NAME));
+          assert.equal(require('./package.json').version, version);
+          assert.equal(lock.version, version);
+          assert.equal(lock.packages[''].version, version);
+          assert.ok(manifest.minAppVersion);
+          assert.equal(require('./versions.json')[version], manifest.minAppVersion);
+          for (const path of ['main.js', 'manifest.json', 'styles.css', 'versions.json']) {
+            const stat = fs.lstatSync(path);
+            assert.ok(stat.isFile() && stat.size > 0, path);
+          }
+          NODE
+          node --check main.js
+          git ls-files --error-unmatch main.js manifest.json styles.css versions.json
+          git diff --exit-code HEAD -- main.js manifest.json styles.css versions.json
 
-      - name: Build plugin
-        run: npm run build
-
-      - name: Create release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: |
-            dist/main.js
-            dist/manifest.json
-            dist/styles.css
+      - name: Publish the tagged files without rebuilding
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            main.js manifest.json styles.css versions.json

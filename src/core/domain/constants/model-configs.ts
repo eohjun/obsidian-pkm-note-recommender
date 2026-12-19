@@ -27,9 +27,8 @@ export {
   getThinkingConfig,
 };
 
-// Keep the plugin's existing Flash preference for connection reasons.
 export const DEFAULT_COMPLETION_MODELS = {
   openai: AI_PROVIDERS.openai.defaultModel,
-  gemini: 'gemini-2.5-flash',
+  gemini: AI_PROVIDERS.gemini.defaultModel,
   anthropic: AI_PROVIDERS.claude.defaultModel,
 };

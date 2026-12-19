@@ -57,6 +57,7 @@ export interface TextCompletionRequest {
  * Text completion response
  */
 export interface TextCompletionResponse {
+  cost?: number;
   text: string;
   model: string;
   tokenCount: number;

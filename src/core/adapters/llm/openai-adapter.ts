@@ -125,13 +125,7 @@ export class OpenAIAdapter extends BaseProvider {
 
     const json = await this.makeRequest<Record<string, unknown>>('/chat/completions', body);
     const result = parseOpenAIResponse(json);
-    if (!result.success) throw new Error(result.error || 'OpenAI API error');
-
-    return {
-      text: result.text,
-      model,
-      tokenCount: result.usage.totalTokens,
-    };
+    return this.completionResponse(result);
   }
 
   protected extractErrorMessage(errorData: unknown, statusCode: number): string {

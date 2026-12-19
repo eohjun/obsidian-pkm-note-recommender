@@ -49,7 +49,7 @@ test('keep the embedding index across API key edits and apply the saved model', 
   assert.equal(reads.length, 1);
   assert.equal(plugin.vaultEmbeddingService, service);
   assert.equal((await service.getStats()).totalEmbeddings, 2);
-  assert.equal(plugin.connectionReasonService.provider.completionModel, 'gpt-5.4-mini');
+  assert.equal(plugin.connectionReasonService.provider.completionModel, 'gpt-6.1-terra');
   await plugin.settingsAdapter.resetToDefaults();
   assert.equal(plugin.connectionReasonService.isReady(), false);
   await plugin.settingsAdapter.updateSettings({ useSemanticSimilarity: false });
@@ -77,7 +77,10 @@ test('validate Claude credentials with Anthropic and keep Voyage embeddings sepa
   assert.equal(requests[0].url, 'https://api.anthropic.com/v1/models');
   assert.equal(requests[0].method, 'GET');
   assert.equal(requests[0].headers['x-api-key'], apiKey);
+  assert.equal(requests[0].headers['anthropic-version'], '2026-10-21');
   await provider.generateCompletion({ prompt: 'test' });
+  assert.equal(requests[1].headers['anthropic-version'], '2026-10-21');
+  assert.deepEqual(JSON.parse(requests[1].body).thinking, { type: 'adaptive' });
   assert.equal(requests[1].url, 'https://api.anthropic.com/v1/messages');
   await assert.rejects(provider.generateEmbedding({ text: 'test' }));
   assert.equal(requests.length, 2);
@@ -96,7 +99,9 @@ test('Gemini completions retain the configured endpoint and saved model', async 
   });
   const response = await adapter.generateCompletion({ prompt: 'test' });
   assert.equal(response.text, 'ok');
-  assert.equal(request.url, 'https://example.invalid/models/gemini-2.5-pro:generateContent?key=fixture');
+  assert.equal(request.url, 'https://example.invalid/models/gemini-helium:generateContent');
+  assert.equal(request.headers['x-goog-api-key'], 'fixture');
+  assert.equal(response.model, 'gemini-helium');
 });
 
 test('use the host Markdown view class to get a command selection', () => {
@@ -110,4 +115,62 @@ test('use the host Markdown view class to get a command selection', () => {
     },
   } }, {});
   assert.equal(adapter.getCurrentContext().selection, 'selection');
+});
+
+test('migrate existing tiers once while keeping custom models, cache and credentials', async () => {
+  const { SettingsAdapter } = load('src/core/adapters/obsidian/settings-adapter.ts', { PluginSettingTab: class {} });
+  let writes = 0;
+  let data = { 'connection-reasons-cache': ['fixture'], llm: { anthropicApiKey: 'fixture',
+    completionModels: { anthropic: 'claude-opus-4-7', openai: 'my-id', gemini: 'gemini-3.1-pro-preview' } } };
+  const adapter = new SettingsAdapter({
+    loadData: async () => structuredClone(data), saveData: async next => { writes++; data = structuredClone(next); },
+  });
+  await adapter.loadSettings();
+  await adapter.loadSettings();
+  assert.equal(writes, 1);
+  assert.deepEqual(data.llm.completionModels, { anthropic: 'claude-opus-5-5', openai: 'my-id', gemini: 'gemini-4-carbon' });
+  assert.equal(data.llm.anthropicApiKey, 'fixture');
+  assert.deepEqual(data['connection-reasons-cache'], ['fixture']);
+});
+
+test('Gemini key check allows new prefixes and rejects partial responses', async () => {
+  const requests = [];
+  const { validateApiKeyFormat, GeminiAdapter } = load('src/core/adapters/llm/index.ts', {
+    requestUrl: async req => {
+      requests.push(req);
+      return { status: 200, json: { models: [], candidates: [
+        { finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'partial' }] } },
+      ] } };
+    },
+  });
+  const adapter = new GeminiAdapter({ apiKey: 'fixture' });
+  assert.equal(validateApiKeyFormat('gemini', 'fixture'), true);
+  assert.equal(adapter.isConfigured(), true);
+  assert.equal(await adapter.validateApiKey(), true);
+  await assert.rejects(adapter.generateCompletion({ prompt: 'test' }), /MAX_TOKENS/);
+  for (const req of requests) {
+    assert.doesNotMatch(req.url, /fixture/);
+    assert.equal(req.headers['x-goog-api-key'], 'fixture');
+  }
+});
+
+test('OpenAI rejects refusal and applies long-context rates to the selected tier', async () => {
+  let refused = true;
+  const { OpenAIAdapter } = load('src/core/adapters/llm/openai-adapter.ts', {
+    requestUrl: async req => {
+      const body = JSON.parse(req.body);
+      assert.equal(body.model, 'gpt-6.1-terra');
+      assert.equal(body.reasoning_effort, 'none');
+      assert.ok(body.max_completion_tokens > 0);
+      return { status: 200, json: {
+        choices: [{ finish_reason: 'stop', message: { refusal: refused, content: 'text' } }],
+        usage: { prompt_tokens: 300000, completion_tokens: 1000 },
+      } };
+    },
+  });
+  const adapter = new OpenAIAdapter({ apiKey: 'fixture', completionModel: 'gpt-5.4-mini' });
+  await assert.rejects(adapter.generateCompletion({ prompt: 'test' }), /refused/);
+  refused = false;
+  const result = await adapter.generateCompletion({ prompt: 'test' });
+  assert.ok(Math.abs(result.cost - 0.6075) < 1e-12);
 });

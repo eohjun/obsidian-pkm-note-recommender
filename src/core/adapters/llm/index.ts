@@ -45,8 +45,8 @@ export const LLM_PROVIDERS: Record<
   gemini: {
     name: 'Google Gemini',
     description: 'Gemini models with generous free tier',
-    keyPrefix: 'AIza',
-    keyPlaceholder: 'AIza...',
+    keyPrefix: '',
+    keyPlaceholder: 'Google API key',
     docsUrl: 'https://aistudio.google.com/apikey',
   },
   anthropic: {
@@ -106,7 +106,7 @@ export function validateApiKeyFormat(
     case 'openai':
       return apiKey.startsWith('sk-');
     case 'gemini':
-      return apiKey.startsWith('AIza');
+      return apiKey.trim().length > 0;
     case 'anthropic':
       return apiKey.startsWith(LLM_PROVIDERS.anthropic.keyPrefix);
     default:
