@@ -161,6 +161,7 @@ function dashboard(name = 'secondbrain') {
     },
     registerView: (_, fn) => { create = fn; },
     addCommand: cmd => commands.push(cmd),
+    registerEditorExtension(extension) { this.extension = extension; },
     registerEvent() {}, addRibbonIcon() {}, addSettingTab() {},
     addStatusBarItem: () => new Element('div'),
   });
@@ -450,8 +451,9 @@ test('unsaved editor text is not overwritten and saving allows the same button t
   await d.start();
   await d.send();
   const draft = 'draft not yet saved';
+  const editor = mockEditor(draft);
   const view = Object.assign(new host.MarkdownView(), { file: d.source,
-    getMode: () => 'source', editor: { getValue: () => draft } });
+    getMode: () => 'source', editor });
   const leaves = d.app.workspace.getLeavesOfType;
   d.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }] : leaves(type);
   const button = d.find('.pkm-add-connection-btn');
@@ -460,8 +462,8 @@ test('unsaved editor text is not overwritten and saving allows the same button t
   assert.match(notices.at(-1), /저장 후/);
   d.source.body = draft;
   await button.click();
-  assert.deepEqual(d.writes, [d.source]);
-  assert.ok(d.source.body.startsWith(draft));
+  assert.equal(d.writes.length, 0);
+  assert.equal(editor.getValue(), draft + '\n\n' + heading + '\n\n' + line + '\n');
 });
 
 test('prefer a generic related section and unique basename even under absolute-link preferences', async () => {
@@ -540,4 +542,268 @@ test('wiki control documents are excluded before opening or analysis', async () 
   }
   assert.equal(d.opened.length + d.writes.length + d.prompts.length, 0);
   assert.equal(notices.length, 4);
+});
+
+async function connectBody(body, name = 'secondbrain', title) {
+  const d = dashboard(name);
+  if (title) Object.assign(d.target, { basename: title, path: 'Notes/' + title + '.md' });
+  d.source.body = body;
+  await d.start();
+  await d.send();
+  await d.find('.pkm-add-connection-btn').click();
+  return d;
+}
+
+const heading = '### 🔗 연결된 노트';
+const line = '- [[대상 + 10%]] • 적용 사례 — ' + result.reason;
+const wikiLine = '- [[대상 + 10%]] — ' + result.reason;
+for (const [name, title, added] of [['secondbrain', heading, line], ['investment', '## 관련 문서', wikiLine]]) {
+  test('1.1 keep the last link with all of its children and continuation lines in ' + name, async () => {
+    const old = title + '\n- [[Other]]\n  continuation\n  - nested\n    - child\n\n  more';
+    const d = await connectBody(old + '\n\n## Next', name);
+    assert.equal(d.source.body, old + '\n' + added + '\n\n## Next');
+  });
+}
+
+for (const start of ['```inline``` 설명\n```', '```md\n    ```']) {
+  test('1.2 distinguish a real fenced block after ' + JSON.stringify(start), async () => {
+    const old = [start, heading, '```', heading, '- [[대상 + 10%]]', '```js', 'x', '```'].join('\n');
+    const d = await connectBody(old);
+    assert.equal(d.source.body, old);
+    assert.match(notices.at(-1), /이미 연결/);
+  });
+}
+
+test('1.3 preserve the underline of a final Setext heading', async () => {
+  const old = '본문\n결론\n---';
+  const d = await connectBody(old);
+  assert.equal(d.source.body, old + '\n\n' + heading + '\n\n' + line + '\n');
+});
+for (const prefix of ['   ---', '---']) {
+  test('1.4 opening rule does not swallow the section ' + JSON.stringify(prefix), async () => {
+    const old = prefix + '\n본문\n' + heading + '\n- [[Other]]';
+    const d = await connectBody(old);
+    assert.equal(d.source.body, old + '\n' + line);
+  });
+}
+test('1.5 a table immediately after the heading stays a table', async () => {
+  const table = '| 문서 | 설명 |\n| --- | --- |\n| [[Other]] | 기존 |';
+  const d = await connectBody('## 관련 문서\n' + table, 'basement');
+  assert.equal(d.source.body, '## 관련 문서\n' + table + '\n\n' + wikiLine);
+});
+
+for (const [body, title] of [
+  ['| 문서 | 메모 |\n|---|---|\n| [[대상 + 10%\\|별칭]] | 메모 |'],
+  ['[별칭](<Notes/sub/대상 + 10%.md>)'],
+  ['[별칭](Notes/sub/대상 + 10%.md)'],
+  ['[별칭](Notes/PER (2026).md)', 'PER (2026)'],
+  ['[별칭](Notes/Target.md "설명")', 'Target'],
+  ['문법 [[ 예시: [[대상 + 10%]]'],
+  ['기호 \\` 설명 [[대상 + 10%]] `code`'],
+  ['---\nrefs: ["[[대상 + 10%]]"]\n---\ntext'],
+  ['![[대상 + 10%#제목]]'],
+]) {
+  test('2.1-2.3 detect a real duplicate in ' + JSON.stringify(body), async () => {
+    const d = await connectBody(body, 'secondbrain', title);
+    assert.equal(d.writes.length, 0);
+    assert.match(notices.at(-1), /이미 연결/);
+  });
+}
+for (const example of [
+  '예시 ``[[대상 + 10%]]``', '%% [[대상 + 10%]] %%', '<!-- [[대상 + 10%]] -->',
+  '\\[[대상 + 10%]]', '> ```md\n> [[대상 + 10%]]\n> ```', '- example\n\n    ```md\n    [[대상 + 10%]]\n    ```',
+  '    ```md\n    [[대상 + 10%]]\n    ```',
+]) {
+  test('2.3-2.4 ignore non-links in ' + JSON.stringify(example), async () => {
+    const d = await connectBody(example);
+    assert.equal(d.source.body, example + '\n\n' + heading + '\n\n' + line + '\n');
+  });
+}
+
+test('4.1 a show command sharing a pending reveal cannot replace the selected pair', async () => {
+  const d = dashboard();
+  const wait = Promise.withResolvers();
+  d.app.metadataCache.getFileCache = () => ({ frontmatter: { tags: ['shared'] } });
+  d.app.workspace.revealLeaf = () => wait.promise;
+  await d.start();
+  const sending = d.send();
+  await tick();
+  const showing = d.plugin.activateView();
+  wait.resolve();
+  await Promise.all([sending, showing]);
+  await tick();
+  assert.equal(d.prompts.length, 1);
+  assert.ok(d.find('.pkm-dashboard-label'));
+});
+
+test('4.2 cold-start requests analyze only the latest valid pair even with slow openFile', async () => {
+  const d = dashboard();
+  const wait = Promise.withResolvers();
+  const leaf = d.app.workspace.getLeaf();
+  d.app.workspace.getLeaf = () => ({ openFile: async file => {
+    if (file === d.other) await wait.promise;
+    await leaf.openFile(file);
+  } });
+  await d.send();
+  await d.send({ source: d.other.path });
+  await d.start();
+  wait.resolve();
+  await tick();
+  assert.equal(d.prompts.length, 1);
+  assert.ok(d.prompts[0].includes(d.other.body));
+});
+
+test('6.1 successful connection releases automatic updates', async () => {
+  const d = await connectBody('original');
+  await d.app.workspace.getLeaf().openFile(d.other);
+  await tick();
+  assert.ok(d.find('.pkm-connection-source').text.includes(d.other.path));
+  assert.equal(d.prompts.length, 1);
+});
+
+test('6.2 trailing slash on the configured folder permits automatic updates', async () => {
+  const d = dashboard();
+  await d.start();
+  d.plugin.settings.zettelkastenFolder += '/';
+  await d.app.workspace.getRightLeaf().setViewState();
+  await d.app.workspace.getLeaf().openFile(d.other);
+  await tick();
+  assert.ok(d.find('.pkm-connection-source')?.text.includes(d.other.path));
+});
+
+for (const mode of ['failure', 'offline', 'tag-only']) {
+  test('6.4 explicit manual classification and reason in ' + mode + ' mode', async () => {
+    const d = dashboard();
+    await d.start(mode === 'failure' ? async () => ({ text: 'invalid' }) : null);
+    if (mode === 'tag-only') {
+      d.app.metadataCache.getFileCache = () => ({ frontmatter: { tags: ['shared'] } });
+      await d.plugin.activateView();
+    } else await d.send();
+    const button = d.find('.pkm-add-connection-btn');
+    await d.text('직접 입력').click();
+    assert.equal(d.find('textarea').value, '');
+    await d.text('적용').click();
+    assert.equal(button.disabled, true);
+    d.find('select').value = '비판 관점';
+    d.find('textarea').value = '직접 적은 연결 사유';
+    await d.text('적용').click();
+    assert.equal(d.writes.length, 0);
+    await button.click();
+    assert.equal(d.writes.length, 1);
+    assert.ok(d.source.body.includes('• 비판 관점 — 직접 적은 연결 사유'));
+    assert.equal(d.prompts.length, mode === 'failure' ? 1 : 0);
+  });
+}
+
+test('3.1 insert into the live editor without starting a competing full-file write', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const editor = mockEditor(d.source.body);
+  const view = Object.assign(new host.MarkdownView(), { file: d.source, getMode: () => 'source', editor });
+  const leaves = d.app.workspace.getLeavesOfType;
+  d.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }] : leaves(type);
+  await d.find('.pkm-add-connection-btn').click();
+  editor.replaceRange('typing', 0);
+  assert.equal(d.writes.length, 0);
+  assert.equal(editor.getValue(), 'typingsource text\n\n' + heading + '\n\n' + line + '\n');
+});
+
+function mockEditor(text) {
+  return {
+    getValue: () => text, offsetToPos: offset => offset,
+    replaceRange(value, pos) { text = text.slice(0, pos) + value + text.slice(pos); },
+  };
+}
+
+test('3.1 a non-leaf editor with an unsaved draft prevents a vault write', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const editor = mockEditor('canvas draft');
+  const info = { file: d.source, editor };
+  const observer = d.plugin.extension?.create({ state: { field: () => info } });
+  const button = d.find('.pkm-add-connection-btn');
+  await button.click();
+  assert.equal(d.writes.length, 0);
+  assert.equal(editor.getValue(), 'canvas draft');
+  assert.match(notices.at(-1), /저장 후/);
+  observer.destroy();
+  await button.click();
+  assert.deepEqual(d.writes, [d.source]);
+});
+
+test('empty frontmatter is not split by the insertion', async () => {
+  const d = await connectBody('---\n---\n');
+  assert.equal(d.source.body, '---\n---\n\n' + heading + '\n\n' + line + '\n');
+});
+
+test('a valid selection supersedes pending openFile and survives an invalid URI and a refresh', async () => {
+  const d = dashboard();
+  await d.start();
+  const wait = Promise.withResolvers();
+  const leaf = d.app.workspace.getLeaf();
+  d.app.workspace.getLeaf = () => ({ openFile: async file => {
+    if (file === d.source) await wait.promise;
+    await leaf.openFile(file);
+  } });
+  const first = d.send();
+  await d.send({ source: d.other.path });
+  await d.send({ target: 'Notes/missing.md' });
+  d.plugin.refreshRecommendations(true);
+  wait.resolve();
+  await first;
+  assert.equal(d.prompts.length, 1);
+  assert.ok(d.prompts[0].includes(d.other.body));
+  assert.ok(d.find('.pkm-dashboard-label'));
+});
+
+test('releasing the pair returns to passive auto recommendations without paying', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  await d.app.workspace.getLeaf().openFile(d.other);
+  await d.text('고정 해제').click();
+  assert.ok(d.find('.pkm-connection-source').text.includes(d.other.path));
+  assert.equal(d.prompts.length, 1);
+});
+
+test('a second request checks the newly edited text before metadata reindexing', async () => {
+  const d = await connectBody('first');
+  const before = d.source.body;
+  await d.send();
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(d.source.body, before);
+  assert.deepEqual(d.writes, [d.source]);
+  assert.match(notices.at(-1), /이미 연결/);
+});
+
+test('an editor rejecting changes cannot yield a false success or a fallback disk write', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const editor = { ...mockEditor(d.source.body), replaceRange() {} };
+  d.app.workspace.activeEditor = { file: d.source, editor };
+  const button = d.find('.pkm-add-connection-btn');
+  await button.click();
+  assert.equal(button.disabled, false);
+  assert.equal(d.writes.length, 0);
+  assert.match(notices.at(-1), /확인할 수 없/);
+});
+
+test('a dashboard selection takes priority over an earlier delayed show command', async () => {
+  const d = dashboard();
+  await d.start();
+  const reveal = Promise.withResolvers();
+  d.app.workspace.revealLeaf = () => reveal.promise;
+  d.app.metadataCache.getFileCache = () => ({ frontmatter: { tags: ['shared'] } });
+  const showing = d.plugin.activateView();
+  await tick();
+  const sending = d.send();
+  await tick();
+  reveal.resolve();
+  await Promise.all([showing, sending]);
+  await tick();
+  assert.equal(d.prompts.length, 1);
+  assert.ok(d.find('.pkm-dashboard-label'));
 });

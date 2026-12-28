@@ -4,8 +4,9 @@
  * Provides note recommendations based on tags, graph connections, and semantic similarity.
  */
 
-import { Plugin, Notice, type ObsidianProtocolData } from 'obsidian';
-import { NoteError, resolvePair } from './core/adapters/obsidian/note-pair.js';
+import { ViewPlugin, type EditorView } from '@codemirror/view';
+import { Plugin, Notice, editorInfoField, type ObsidianProtocolData } from 'obsidian';
+import { checkPair, NoteError, resolvePair, type NotePair } from './core/adapters/obsidian/note-pair.js';
 import { RecommendNotesUseCase } from './core/application/use-cases/recommend-notes.js';
 import { GetNoteContextUseCase } from './core/application/use-cases/get-note-context.js';
 import { VaultEmbeddingService } from './core/application/services/vault-embedding-service.js';
@@ -35,9 +36,12 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   private connectionReasonService!: ConnectionReasonService;
   private addConnectionUseCase: AddConnectionUseCase | null = null;
   private statusBarItem: HTMLElement | null = null;
+  private readonly editors = new Set<EditorView>();
   private layoutReady = false;
   private stopped = false;
   private readonly requests: ObsidianProtocolData[] = [];
+  private pendingPair?: NotePair;
+  private selection = 0;
   private openingPair = false;
   private openingView?: Promise<RecommendationView>;
 
@@ -65,6 +69,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
         (status) => this.updateStatusBar(status),
         this.connectionReasonService,
         this.addConnectionUseCase,
+        () => this.stopped || this.openingPair,
       ),
     );
 
@@ -90,6 +95,8 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
 
     this.stopped = true;
     this.requests.length = 0;
+    this.pendingPair = undefined;
+    this.editors.clear();
     // Save connection reason cache before unload
     if (this.connectionReasonService) {
       await this.connectionReasonService.saveCache(this);
@@ -212,7 +219,9 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.updateConnectionProvider();
 
     // Initialize AddConnectionUseCase
-    this.addConnectionUseCase = new AddConnectionUseCase(this.app, this.settings);
+    this.addConnectionUseCase = new AddConnectionUseCase(this.app, this.settings, () =>
+      Array.from(this.editors, view => view.state.field(editorInfoField, false)),
+    );
     console.info('AddConnectionUseCase initialized');
   }
 
@@ -327,9 +336,14 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   }
 
   private registerEventHandlers(): void {
+    // Embedded editors (e.g. Canvas cards) need not have a Markdown leaf.
+    this.registerEditorExtension(ViewPlugin.define(view => {
+      this.editors.add(view);
+      return { destroy: () => { this.editors.delete(view); } };
+    }));
     this.registerEvent(this.app.workspace.on('file-open', file => {
       if (this.settings.autoShowRecommendations && !this.openingPair && file &&
-          file.path.startsWith(this.settings.zettelkastenFolder + '/') &&
+          file.path.startsWith(this.settings.zettelkastenFolder.replace(/\/+$/, '') + '/') &&
           file.extension === 'md' && /^\d{12}/.test(file.basename)) {
         this.refreshRecommendations(false, true);
       }
@@ -337,23 +351,33 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   }
 
   private async openRequests(): Promise<void> {
-    if (!this.layoutReady || this.openingPair || this.stopped) return;
+    if (!this.layoutReady || this.stopped) return;
+    const { vault, workspace } = this.app;
+    // Coalesce only validated selections, including arrivals during openFile/revealLeaf.
+    for (const params of this.requests.splice(0)) {
+      try {
+        // Desktop consumes vault during routing. Other hosts may forward it.
+        if ('path' in params || (params.vault !== undefined && params.vault !== vault.getName())) {
+          throw new NoteError('볼트 지정이 올바르지 않습니다.');
+        }
+        this.pendingPair = resolvePair(vault, this.settings.zettelkastenFolder, params.source, params.target);
+        this.selection++;
+      } catch (error) {
+        new Notice(error instanceof NoteError ? error.message : '지정한 노트를 확인할 수 없습니다.');
+      }
+    }
+    if (this.openingPair) return;
     this.openingPair = true;
     try {
-      // Serialize opening files and leaves only. A slow analysis never blocks a new pair.
-      while (this.requests.length && !this.stopped) {
-        const params = this.requests.shift()!;
+      while (this.pendingPair && !this.stopped) {
+        const pair = this.pendingPair;
+        this.pendingPair = undefined;
         try {
-          const { vault, workspace } = this.app;
-          // Desktop consumes vault during routing. Other hosts may forward it.
-          if ('path' in params || (params.vault !== undefined && params.vault !== vault.getName())) {
-            throw new NoteError('볼트 지정이 올바르지 않습니다.');
-          }
-          const pair = resolvePair(vault, this.settings.zettelkastenFolder, params.source, params.target);
+          checkPair(vault, this.settings.zettelkastenFolder, pair);
           await workspace.getLeaf().openFile(pair.source.file);
-          if (this.stopped) return;
+          if (this.pendingPair || this.stopped) continue;
           const view = await this.getView();
-          if (!this.stopped) view.showDashboardPair(pair);
+          if (!this.pendingPair && !this.stopped) view.showDashboardPair(pair);
         } catch (error) {
           new Notice(error instanceof NoteError ? error.message : '노트 또는 추천 패널을 열 수 없습니다.');
         }
@@ -380,9 +404,11 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   }
 
   async activateView(): Promise<void> {
+    if (this.openingPair || this.stopped) return;
+    const selection = this.selection;
     try {
       const view = await this.getView();
-      if (!this.stopped && !this.openingPair) await view.refresh();
+      if (selection === this.selection) await view.refresh();
     } catch {
       new Notice('추천 패널을 열 수 없습니다.');
     }
