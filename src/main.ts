@@ -4,7 +4,8 @@
  * Provides note recommendations based on tags, graph connections, and semantic similarity.
  */
 
-import { Plugin, Notice, type WorkspaceLeaf } from 'obsidian';
+import { Plugin, Notice, type ObsidianProtocolData } from 'obsidian';
+import { NoteError, resolvePair } from './core/adapters/obsidian/note-pair.js';
 import { RecommendNotesUseCase } from './core/application/use-cases/recommend-notes.js';
 import { GetNoteContextUseCase } from './core/application/use-cases/get-note-context.js';
 import { VaultEmbeddingService } from './core/application/services/vault-embedding-service.js';
@@ -34,10 +35,20 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   private connectionReasonService!: ConnectionReasonService;
   private addConnectionUseCase: AddConnectionUseCase | null = null;
   private statusBarItem: HTMLElement | null = null;
-  private isRefreshing = false;
+  private layoutReady = false;
+  private stopped = false;
+  private readonly requests: ObsidianProtocolData[] = [];
+  private openingPair = false;
+  private openingView?: Promise<RecommendationView>;
 
   async onload(): Promise<void> {
     console.info('Loading PKM Note Recommender plugin');
+
+    // Register before the first await so a cold-start URI survives initialization.
+    this.registerObsidianProtocolHandler('pkm-recommend', params => {
+      this.requests.push(params);
+      return this.openRequests();
+    });
 
     await this.initializeSettings();
     this.initializeAdapters();
@@ -68,11 +79,17 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.updateStatusBar('ready');
 
     this.addSettingTab(new PKMSettingTab(this.app, this, this.settingsAdapter));
+    this.app.workspace.onLayoutReady(() => {
+      this.layoutReady = true;
+      void this.openRequests();
+    });
   }
 
   async onunload(): Promise<void> {
     console.info('Unloading PKM Note Recommender plugin');
 
+    this.stopped = true;
+    this.requests.length = 0;
     // Save connection reason cache before unload
     if (this.connectionReasonService) {
       await this.connectionReasonService.saveCache(this);
@@ -94,6 +111,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
       const wasEnabled = this.settings.useSemanticSimilarity;
       // Existing sidebar views retain this object.
       Object.assign(this.settings, this.settingsAdapter.getSettings());
+      this.vaultAdapter?.setBasePath(this.settings.zettelkastenFolder);
       this.updateConnectionProvider();
       if (wasEnabled !== this.settings.useSemanticSimilarity) {
         await this.reinitializeEmbeddingService();
@@ -194,7 +212,7 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
     this.updateConnectionProvider();
 
     // Initialize AddConnectionUseCase
-    this.addConnectionUseCase = new AddConnectionUseCase(this.app);
+    this.addConnectionUseCase = new AddConnectionUseCase(this.app, this.settings);
     console.info('AddConnectionUseCase initialized');
   }
 
@@ -309,65 +327,71 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
   }
 
   private registerEventHandlers(): void {
-    if (this.settings.autoShowRecommendations) {
-      this.registerEvent(
-        this.app.workspace.on('file-open', (file) => {
-          if (file && this.isValidNoteFile(file.path)) {
-            this.refreshRecommendations();
-          }
-        }),
-      );
-    }
-
-    // Note: Auto-embedding is handled by the Vault Embeddings plugin.
-    // PKM Note Recommender only consumes the shared embeddings.
+    this.registerEvent(this.app.workspace.on('file-open', file => {
+      if (this.settings.autoShowRecommendations && !this.openingPair && file &&
+          file.path.startsWith(this.settings.zettelkastenFolder + '/') &&
+          file.extension === 'md' && /^\d{12}/.test(file.basename)) {
+        this.refreshRecommendations(false, true);
+      }
+    }));
   }
 
-  private isValidNoteFile(path: string): boolean {
-    return (
-      path.startsWith(this.settings.zettelkastenFolder) &&
-      path.endsWith('.md') &&
-      /^\d{12}/.test(path.split('/').pop() ?? '')
-    );
+  private async openRequests(): Promise<void> {
+    if (!this.layoutReady || this.openingPair || this.stopped) return;
+    this.openingPair = true;
+    try {
+      // Serialize opening files and leaves only. A slow analysis never blocks a new pair.
+      while (this.requests.length && !this.stopped) {
+        const params = this.requests.shift()!;
+        try {
+          const { vault, workspace } = this.app;
+          // Desktop consumes vault during routing. Other hosts may forward it.
+          if ('path' in params || (params.vault !== undefined && params.vault !== vault.getName())) {
+            throw new NoteError('볼트 지정이 올바르지 않습니다.');
+          }
+          const pair = resolvePair(vault, this.settings.zettelkastenFolder, params.source, params.target);
+          await workspace.getLeaf().openFile(pair.source.file);
+          if (this.stopped) return;
+          const view = await this.getView();
+          if (!this.stopped) view.showDashboardPair(pair);
+        } catch (error) {
+          new Notice(error instanceof NoteError ? error.message : '노트 또는 추천 패널을 열 수 없습니다.');
+        }
+      }
+    } finally {
+      this.openingPair = false;
+    }
+  }
+
+  private getView(): Promise<RecommendationView> {
+    this.openingView ??= this.revealView().finally(() => { this.openingView = undefined; });
+    return this.openingView;
+  }
+
+  private async revealView(): Promise<RecommendationView> {
+    const { workspace } = this.app;
+    const existing = workspace.getLeavesOfType(VIEW_TYPE_RECOMMENDATIONS)[0];
+    const leaf = existing ?? workspace.getRightLeaf(false);
+    if (!leaf) throw new NoteError('추천 패널을 열 수 없습니다.');
+    if (!existing) await leaf.setViewState({ type: VIEW_TYPE_RECOMMENDATIONS, active: true });
+    await workspace.revealLeaf(leaf);
+    if (!(leaf.view instanceof RecommendationView)) throw new NoteError('추천 패널을 불러올 수 없습니다.');
+    return leaf.view;
   }
 
   async activateView(): Promise<void> {
-    const { workspace } = this.app;
-    let leaf: WorkspaceLeaf | null = null;
-    const leaves = workspace.getLeavesOfType(VIEW_TYPE_RECOMMENDATIONS);
-
-    if (leaves.length > 0) {
-      leaf = leaves[0];
-    } else {
-      leaf = workspace.getRightLeaf(false);
-      if (leaf) {
-        await leaf.setViewState({ type: VIEW_TYPE_RECOMMENDATIONS, active: true });
-      }
-    }
-
-    if (leaf) {
-      workspace.revealLeaf(leaf);
-      // Always refresh after revealing to ensure up-to-date recommendations
-      this.refreshRecommendations();
+    try {
+      const view = await this.getView();
+      if (!this.stopped && !this.openingPair) await view.refresh();
+    } catch {
+      new Notice('추천 패널을 열 수 없습니다.');
     }
   }
 
-  refreshRecommendations(forceRefresh = false): void {
-    if (this.isRefreshing) return;
-    this.isRefreshing = true;
-
-    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_RECOMMENDATIONS);
-    const promises: Promise<void>[] = [];
-    for (const leaf of leaves) {
-      const view = leaf.view;
-      if (view instanceof RecommendationView) {
-        promises.push(view.refresh(forceRefresh));
-      }
+  refreshRecommendations(forceRefresh = false, automatic = false): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_RECOMMENDATIONS)) {
+      if (leaf.view instanceof RecommendationView) void leaf.view.refresh(forceRefresh, automatic);
     }
-
-    Promise.all(promises).finally(() => {
-      this.isRefreshing = false;
-    });
   }
 
   updateStatusBar(status: 'ready' | 'loading' | 'error' | number): void {

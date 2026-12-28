@@ -1,21 +1,8 @@
-/**
- * AddConnectionUseCase
- *
- * Handles adding a connection to the current note's "연결된 노트" section.
- * Follows the permanent-note-author format:
- * `- [[noteId title]] • 분류 — 사유`
- */
+import { MarkdownView, type App, type MetadataCache } from 'obsidian';
+import { checkPair, isWiki, NoteError, type NotePair } from '../../adapters/obsidian/note-pair.js';
+import { ConnectionClassification, type ConnectionClassificationProps } from '../../domain/value-objects/connection-classification.js';
 
-import type { App, TFile } from 'obsidian';
-import type { ConnectionClassificationType } from '../../domain/value-objects/connection-classification.js';
-
-export interface AddConnectionRequest {
-  sourceFilePath: string;
-  targetNoteId: string;
-  targetTitle: string;
-  classification: ConnectionClassificationType;
-  reason: string;
-}
+export type AddConnectionRequest = NotePair & ConnectionClassificationProps;
 
 export interface AddConnectionResponse {
   success: boolean;
@@ -23,218 +10,125 @@ export interface AddConnectionResponse {
   alreadyExists?: boolean;
 }
 
-const CONNECTED_NOTES_HEADING = '### 🔗 연결된 노트';
-const RELATED_TAGS_HEADING = '### 🏷️ 관련 태그';
+const CONNECTED = '### 🔗 연결된 노트';
+
+class DuplicateLink extends NoteError {}
 
 export class AddConnectionUseCase {
-  constructor(private readonly app: App) {}
+  constructor(private readonly app: App, private readonly settings: { zettelkastenFolder: string }) {}
 
-  /**
-   * Execute the use case: add a connection to the source note
-   */
   async execute(request: AddConnectionRequest): Promise<AddConnectionResponse> {
-    const {
-      sourceFilePath,
-      targetNoteId,
-      targetTitle,
-      classification,
-      reason,
-    } = request;
-
-    // Get the source file
-    const file = this.app.vault.getAbstractFileByPath(sourceFilePath);
-    if (!file) {
-      return {
-        success: false,
-        message: '소스 노트를 찾을 수 없습니다.',
-      };
-    }
-
-    // Type guard for TFile
-    if (!this.isTFile(file)) {
-      return {
-        success: false,
-        message: '유효한 마크다운 파일이 아닙니다.',
-      };
-    }
-
+    const { source, target } = request;
+    const { vault, metadataCache } = this.app;
+    const verify = () => checkPair(vault, this.settings.zettelkastenFolder, request);
     try {
-      // Read current content
-      const content = await this.app.vault.read(file);
-
-      // Format the new connection line (use title only, not hash ID)
-      const linkText = `[[${targetTitle}]]`;
-      const newConnection = `- ${linkText} • ${classification} — ${reason}`;
-
-      // Check if link already exists (by title, not by hash ID)
-      if (this.hasExistingLink(content, targetTitle)) {
-        return {
-          success: false,
-          message: '이미 연결된 노트입니다.',
-          alreadyExists: true,
-        };
+      verify();
+      if (!vault.process) throw new NoteError('안전하게 연결하려면 Obsidian 1.1.0 이상이 필요합니다.');
+      const connection = ConnectionClassification.create(request);
+      if (connection.reason === '관련 주제로 연결됨' || /[\r\n]|\[\[|\]\(/.test(connection.reason)) {
+        throw new NoteError('링크를 제외한 한 줄의 구체적인 사유를 입력하세요.');
       }
-
-      // Find or create the connected notes section and add the connection
-      const updatedContent = this.addConnectionToContent(
-        content,
-        newConnection,
-      );
-
-      // Write updated content
-      await this.app.vault.modify(file, updatedContent);
-
-      return {
-        success: true,
-        message: `연결 추가됨: ${targetTitle}`,
-      };
+      await vault.process(source.file, content => {
+        verify();
+        for (const { view } of this.app.workspace.getLeavesOfType('markdown')) {
+          if (view instanceof MarkdownView && view.file === source.file && view.getMode() === 'source' &&
+              view.editor.getValue().replace(/\r\n/g, '\n') !== content.replace(/\r\n/g, '\n')) {
+            throw new NoteError('편집 중인 내용과 파일이 다릅니다. 저장 후 다시 연결하세요.');
+          }
+        }
+        const link = metadataCache.getFirstLinkpathDest(target.file.basename, source.path) === target.file
+          ? target.file.basename : metadataCache.fileToLinktext(target.file, source.path, true);
+        if (!link || /[\[\]#|\r\n]/.test(link) ||
+            metadataCache.getFirstLinkpathDest(link, source.path) !== target.file) {
+          throw new NoteError('대상 링크를 확인할 수 없습니다. 파일 이름과 색인을 확인하세요.');
+        }
+        const wiki = isWiki(vault, source.path);
+        const detail = wiki ? `— ${connection.reason}` : connection.toMarkdownFormat();
+        const line = `- [[${link}]] ${detail}`;
+        return insertConnection(content, line, wiki, request, metadataCache);
+      });
+      return { success: true, message: '연결을 추가했습니다.' };
     } catch (error) {
-      console.error('Failed to add connection:', error);
       return {
         success: false,
-        message: `연결 추가 실패: ${(error as Error).message}`,
+        message: error instanceof NoteError ? error.message : '연결을 추가하지 못했습니다.',
+        alreadyExists: error instanceof DuplicateLink,
       };
     }
   }
+}
 
-  /**
-   * Type guard to check if file is a TFile
-   */
-  private isTFile(file: unknown): file is TFile {
-    return (
-      file !== null &&
-      typeof file === 'object' &&
-      'path' in file &&
-      'basename' in file &&
-      'extension' in file
-    );
+function linksToTarget(line: string, { source, target }: NotePair, cache: MetadataCache): boolean {
+  for (const match of line.matchAll(/\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]|\]\(([^)]+)\)/g)) {
+    let path = match[1] ?? match[2].split('#')[0];
+    if (!match[1]) {
+      try { path = decodeURIComponent(path); } catch { continue; }
+    }
+    if (cache.getFirstLinkpathDest(path.trim(), source.path) === target.file) return true;
   }
+  return false;
+}
 
-  /**
-   * Check if a link to the target note already exists
-   */
-  private hasExistingLink(content: string, targetTitle: string): boolean {
-    // Match [[title]] or [[title|alias]] pattern
-    // Escape special regex characters in title
-    const escapedTitle = targetTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const linkPattern = new RegExp(`\\[\\[${escapedTitle}(\\|[^\\]]*)?\\]\\]`);
-    return linkPattern.test(content);
-  }
-
-  /**
-   * Add connection line to the content, handling section creation if needed
-   */
-  private addConnectionToContent(
-    content: string,
-    newConnection: string,
-  ): string {
-    const sectionIndex = content.indexOf(CONNECTED_NOTES_HEADING);
-
-    if (sectionIndex !== -1) {
-      // Section exists - find where to insert the new connection
-      return this.insertIntoExistingSection(content, sectionIndex, newConnection);
-    } else {
-      // Section doesn't exist - create it
-      return this.createNewSection(content, newConnection);
+// Scan the current text inside Vault.process. Cached heading offsets can be stale.
+function insertConnection(content: string, line: string, wiki: boolean, pair: NotePair, cache: MetadataCache): string {
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  let frontmatter = lines[0]?.trim() === '---';
+  let trailingRule = -1;
+  let fence = '';
+  let section = -1;
+  let genericSection = false;
+  let before = -1;
+  let lastLink = -1;
+  let inSection = false;
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i].trimEnd();
+    if (frontmatter) {
+      if (i > 0 && text === '---') frontmatter = false;
+      if (linksToTarget(text, pair, cache)) throw new DuplicateLink('이미 연결된 노트입니다.');
+      continue;
+    }
+    if (fence) {
+      const end = text.trimStart();
+      if (end.startsWith(fence) && /^[`]+$|^~+$/.test(end)) fence = '';
+      continue;
+    }
+    const marker = text.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (text) trailingRule = text === '---' ? i : -1;
+    if (linksToTarget(text.replace(/`[^`]*`/g, ''), pair, cache)) {
+      throw new DuplicateLink('이미 연결된 노트입니다.');
+    }
+    if (/^#{1,6}\s/.test(text)) {
+      inSection = false;
+      const generic = wiki && /^##\s+관련\s+(개념|문서|항목|페이지|주제)$/.test(text);
+      const related = wiki ? /^##\s+관련\s+/.test(text) : text === CONNECTED;
+      if ((section < 0 && related) || (!genericSection && generic)) {
+        genericSection = generic;
+        section = i;
+        lastLink = -1;
+        inSection = true;
+      }
+      if (before < 0 && (wiki ? /^## (출처|History)$/.test(text) : text === '### 🏷️ 관련 태그')) before = i;
+    } else if (inSection && /^- \[\[/.test(text)) {
+      lastLink = i;
     }
   }
-
-  /**
-   * Insert connection into existing "연결된 노트" section
-   */
-  private insertIntoExistingSection(
-    content: string,
-    sectionIndex: number,
-    newConnection: string,
-  ): string {
-    // Find the end of the section (next heading or end of file)
-    const afterHeading = sectionIndex + CONNECTED_NOTES_HEADING.length;
-    const remainingContent = content.substring(afterHeading);
-
-    // Find next section boundary (## or ### heading)
-    const nextSectionMatch = remainingContent.match(/\n(#{2,3}\s)/);
-    const sectionEndOffset = nextSectionMatch
-      ? afterHeading + nextSectionMatch.index!
-      : content.length;
-
-    // Get the section content
-    const sectionContent = content.substring(afterHeading, sectionEndOffset);
-
-    // Find the last link line in the section to insert after it
-    const linkLines = sectionContent.match(/^- \[\[.+\]\].*$/gm);
-
-    if (linkLines && linkLines.length > 0) {
-      // Find the position of the last link line
-      const lastLink = linkLines[linkLines.length - 1];
-      const lastLinkIndex = content.lastIndexOf(lastLink, sectionEndOffset);
-      const insertPosition = lastLinkIndex + lastLink.length;
-
-      return (
-        content.substring(0, insertPosition) +
-        '\n' +
-        newConnection +
-        content.substring(insertPosition)
-      );
-    } else {
-      // No existing links - insert right after heading with proper spacing
-      const insertPosition = afterHeading;
-      const existingSpacing = sectionContent.match(/^\n*/)?.[0] || '';
-      const needsNewline = !existingSpacing.includes('\n\n');
-
-      return (
-        content.substring(0, insertPosition) +
-        (needsNewline ? '\n\n' : '\n') +
-        newConnection +
-        content.substring(insertPosition).replace(/^\n+/, '\n')
-      );
-    }
+  if (frontmatter || fence) throw new NoteError('닫히지 않은 메타데이터나 코드 블록을 먼저 확인하세요.');
+  if (section >= 0) {
+    const at = (lastLink >= 0 ? lastLink : section) + 1;
+    const prefix = lines.slice(0, at).join('');
+    const suffix = lines.slice(at).join('');
+    const gap = (prefix.endsWith('\n') ? '' : eol) + (lastLink < 0 ? eol : '');
+    return prefix + gap + line + (prefix.endsWith('\n') ? eol : '') + suffix;
   }
-
-  /**
-   * Create new "연결된 노트" section
-   */
-  private createNewSection(content: string, newConnection: string): string {
-    // Try to insert before "관련 태그" section if it exists
-    const tagSectionIndex = content.indexOf(RELATED_TAGS_HEADING);
-
-    if (tagSectionIndex !== -1) {
-      // Insert before tags section
-      const beforeTags = content.substring(0, tagSectionIndex).trimEnd();
-      const afterTags = content.substring(tagSectionIndex);
-
-      return (
-        beforeTags +
-        '\n\n' +
-        CONNECTED_NOTES_HEADING +
-        '\n\n' +
-        newConnection +
-        '\n\n' +
-        afterTags
-      );
-    }
-
-    // Try to insert before horizontal rule if it exists at the end
-    const hrMatch = content.match(/\n---\s*$/);
-    if (hrMatch) {
-      const beforeHr = content.substring(0, hrMatch.index!).trimEnd();
-      return (
-        beforeHr +
-        '\n\n' +
-        CONNECTED_NOTES_HEADING +
-        '\n\n' +
-        newConnection +
-        '\n\n---\n'
-      );
-    }
-
-    // Append at the end
-    return (
-      content.trimEnd() +
-      '\n\n' +
-      CONNECTED_NOTES_HEADING +
-      '\n\n' +
-      newConnection +
-      '\n'
-    );
-  }
+  const heading = wiki ? '## 관련 문서' : CONNECTED;
+  if (before < 0) before = trailingRule;
+  const prefix = before < 0 ? content : lines.slice(0, before).join('');
+  const suffix = before < 0 ? '' : lines.slice(before).join('');
+  const gap = !prefix || /\n\r?\n$/.test(prefix) ? '' : prefix.endsWith('\n') ? eol : eol + eol;
+  return prefix + gap + heading + eol + eol + line + eol + (suffix ? eol + suffix : '');
 }

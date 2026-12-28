@@ -10,7 +10,7 @@ import type {
   ILLMProvider,
   TextCompletionRequest,
 } from '../../domain/interfaces/llm-provider.interface.js';
-import type { ConnectionClassificationType } from '../../domain/value-objects/connection-classification.js';
+import { ConnectionClassification, type ConnectionClassificationType } from '../../domain/value-objects/connection-classification.js';
 
 export interface ConnectionReasonResult {
   classification: ConnectionClassificationType;
@@ -20,17 +20,10 @@ export interface ConnectionReasonResult {
 interface CachedReason {
   sourceNoteId: string;
   targetNoteId: string;
+  inputHash: string;
   result: ConnectionReasonResult;
   createdAt: string; // ISO string for serialization
 }
-
-const VALID_CLASSIFICATIONS: ConnectionClassificationType[] = [
-  '상위 맥락',
-  '보충 설명',
-  '적용 사례',
-  '비판 관점',
-  '연결 직관',
-];
 
 const CLASSIFICATION_PROMPT = `당신은 Zettelkasten PKM 시스템의 연결 분류 전문가입니다.
 
@@ -85,18 +78,11 @@ export class ConnectionReasonService {
     return this.provider !== null;
   }
 
-  private getCacheKey(sourceNoteId: string, targetNoteId: string): string {
-    return `${sourceNoteId}:${targetNoteId}`;
+  private getCacheKey(sourceNoteId: string, targetNoteId: string, inputHash: string): string {
+    return `${sourceNoteId}:${targetNoteId}:${inputHash}`;
   }
 
-  /**
-   * Get cached reason if available and not expired
-   */
-  getCachedReason(
-    sourceNoteId: string,
-    targetNoteId: string,
-  ): ConnectionReasonResult | null {
-    const key = this.getCacheKey(sourceNoteId, targetNoteId);
+  private getCachedReason(key: string): ConnectionReasonResult | null {
     const cached = this.cache.get(key);
 
     if (cached) {
@@ -123,15 +109,23 @@ export class ConnectionReasonService {
     targetNoteId: string,
     targetTitle: string,
     targetContent: string,
+    isCurrent: () => boolean,
   ): Promise<ConnectionReasonResult> {
     if (!this.provider) {
-      return this.getDefaultResult();
+      throw new Error('Connection provider unavailable');
     }
 
-    const cacheKey = this.getCacheKey(sourceNoteId, targetNoteId);
-
-    // Check cache first
-    const cached = this.getCachedReason(sourceNoteId, targetNoteId);
+    const inputs = {
+      sourceTitle, sourceContent: this.truncateContent(sourceContent, 800),
+      targetTitle, targetContent: this.truncateContent(targetContent, 800),
+    };
+    const prompt = CLASSIFICATION_PROMPT.replace(/{{(\w+)}}/g, (_, key: keyof typeof inputs) => inputs[key]);
+    // Embedding IDs can collide. Bind both cached and pending results to the model input.
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prompt));
+    if (!isCurrent()) throw new Error('Superseded recommendation');
+    const inputHash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    const cacheKey = this.getCacheKey(sourceNoteId, targetNoteId, inputHash);
+    const cached = this.getCachedReason(cacheKey);
     if (cached) {
       return cached;
     }
@@ -143,48 +137,28 @@ export class ConnectionReasonService {
     }
 
     // Create new request
-    const requestPromise = this.doGenerateReason(
-      sourceTitle,
-      sourceContent,
-      targetTitle,
-      targetContent,
-    )
+    const requestPromise = this.doGenerateReason(prompt)
       .then((result) => {
-        // Cache the result
+        if (this.pendingRequests.get(cacheKey) !== requestPromise) return result;
         this.cache.set(cacheKey, {
           sourceNoteId,
           targetNoteId,
+          inputHash,
           result,
           createdAt: new Date().toISOString(),
         });
-        this.pendingRequests.delete(cacheKey);
         return result;
       })
-      .catch((error) => {
-        console.error('Failed to generate connection reason:', error);
-        this.pendingRequests.delete(cacheKey);
-        return this.getDefaultResult();
+      .finally(() => {
+        if (this.pendingRequests.get(cacheKey) === requestPromise) this.pendingRequests.delete(cacheKey);
       });
 
     this.pendingRequests.set(cacheKey, requestPromise);
     return requestPromise;
   }
 
-  private async doGenerateReason(
-    sourceTitle: string,
-    sourceContent: string,
-    targetTitle: string,
-    targetContent: string,
-  ): Promise<ConnectionReasonResult> {
-    if (!this.provider) {
-      return this.getDefaultResult();
-    }
-
-    const prompt = CLASSIFICATION_PROMPT
-      .replace('{{sourceTitle}}', sourceTitle)
-      .replace('{{sourceContent}}', this.truncateContent(sourceContent, 800))
-      .replace('{{targetTitle}}', targetTitle)
-      .replace('{{targetContent}}', this.truncateContent(targetContent, 800));
+  private async doGenerateReason(prompt: string): Promise<ConnectionReasonResult> {
+    if (!this.provider) throw new Error('Connection provider unavailable');
 
     const request: TextCompletionRequest = {
       prompt,
@@ -216,49 +190,18 @@ export class ConnectionReasonService {
   }
 
   private parseResponse(text: string): ConnectionReasonResult {
-    try {
-      // Extract JSON from response (handle potential markdown code blocks)
-      const jsonMatch = text.match(/\{[\s\S]*?\}/);
-      if (!jsonMatch) {
-        console.warn('No JSON found in LLM response:', text);
-        return this.getDefaultResult();
-      }
-
-      const parsed = JSON.parse(jsonMatch[0]);
-
-      // Validate classification
-      if (!VALID_CLASSIFICATIONS.includes(parsed.classification)) {
-        console.warn('Invalid classification in response:', parsed.classification);
-        return {
-          classification: '연결 직관',
-          reason: parsed.reason || '관련 주제로 연결됨',
-        };
-      }
-
-      // Validate reason
-      const reason = parsed.reason?.trim();
-      if (!reason || reason.length < 5) {
-        return {
-          classification: parsed.classification,
-          reason: '관련 주제로 연결됨',
-        };
-      }
-
-      return {
-        classification: parsed.classification,
-        reason: reason.length > 200 ? reason.substring(0, 197) + '...' : reason,
-      };
-    } catch (error) {
-      console.error('Failed to parse LLM response:', error, text);
-      return this.getDefaultResult();
-    }
+    const json = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
+    const parsed = JSON.parse(json);
+    if (!this.validResult(parsed)) throw new Error('Invalid connection reason');
+    return { classification: parsed.classification, reason: parsed.reason.trim() };
   }
 
-  private getDefaultResult(): ConnectionReasonResult {
-    return {
-      classification: '연결 직관',
-      reason: '관련 주제로 연결됨',
-    };
+  private validResult(result: ConnectionReasonResult): boolean {
+    if (!result || !ConnectionClassification.isValidClassificationType(result.classification) ||
+        typeof result.reason !== 'string') return false;
+    const reason = result.reason.trim();
+    return reason.length >= 5 && reason.length <= 300 && reason !== '관련 주제로 연결됨' &&
+      !/[\r\n]|\[\[|\]\(/.test(reason);
   }
 
   /**
@@ -289,7 +232,7 @@ export class ConnectionReasonService {
 
     for (const item of cacheData) {
       // Skip invalid items
-      if (!item.sourceNoteId || !item.targetNoteId || !item.result) {
+      if (!item?.sourceNoteId || !item.targetNoteId || !item.inputHash || !this.validResult(item.result)) {
         continue;
       }
 
@@ -299,7 +242,7 @@ export class ConnectionReasonService {
         continue;
       }
 
-      const key = this.getCacheKey(item.sourceNoteId, item.targetNoteId);
+      const key = this.getCacheKey(item.sourceNoteId, item.targetNoteId, item.inputHash);
       this.cache.set(key, item);
     }
   }

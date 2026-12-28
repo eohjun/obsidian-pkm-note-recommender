@@ -1,12 +1,4 @@
-/**
- * RecommendationView - Obsidian View for Note Recommendations
- *
- * Enhanced with:
- * - Connection classification and reason display (LLM-generated)
- * - Add connection button (+) for each recommendation
- */
-
-import { ItemView, Notice, type WorkspaceLeaf, TFile } from 'obsidian';
+import { ItemView, Notice, type WorkspaceLeaf } from 'obsidian';
 import type {
   RecommendNotesUseCase,
   RecommendationItem,
@@ -14,457 +6,285 @@ import type {
 import type { ConnectionReasonService, ConnectionReasonResult } from '../core/application/services/connection-reason-service.js';
 import type { AddConnectionUseCase } from '../core/application/use-cases/add-connection.js';
 import type { PKMPluginSettings } from '../core/adapters/obsidian/index.js';
-import type { ConnectionClassificationType } from '../core/domain/value-objects/connection-classification.js';
+import { checkPair, isWiki, NoteError, resolveNote, type NotePair, type NoteRef } from '../core/adapters/obsidian/note-pair.js';
+import { ConnectionClassification, type ConnectionClassificationType } from '../core/domain/value-objects/connection-classification.js';
 import { generateNoteId } from '../core/domain/utils/note-id.js';
 
 export const VIEW_TYPE_RECOMMENDATIONS = 'pkm-recommendations-view';
 
 export type StatusCallback = (status: 'ready' | 'loading' | 'error' | number) => void;
 
-type ConnectionStatus = 'pending' | 'loading' | 'ready' | 'error';
-
-interface EnhancedRecommendation extends RecommendationItem {
-  connection?: ConnectionReasonResult;
-  connectionStatus: ConnectionStatus;
-  isAdded: boolean;
+interface Session {
+  source: NoteRef;
+  pinned?: NoteRef;
+  list: HTMLElement;
 }
 
-interface ViewState {
-  sourceNoteId: string | null;
-  sourceFilePath: string | null;
-  sourceTitle: string | null;
-  sourceContent: string | null;
-  recommendations: EnhancedRecommendation[];
+interface Row {
+  session: Session;
+  pair: NotePair;
+  detail: HTMLElement;
+  button: HTMLButtonElement;
+  reasons: HTMLElement;
+  busy: boolean;
+  added: boolean;
+  connection?: ConnectionReasonResult;
 }
 
 export class RecommendationView extends ItemView {
-  private readonly recommendNotesUseCase: RecommendNotesUseCase;
-  private readonly connectionReasonService: ConnectionReasonService | null;
-  private readonly addConnectionUseCase: AddConnectionUseCase | null;
-  private readonly settings: PKMPluginSettings;
-  private readonly onStatusChange?: StatusCallback;
-  private isLoading = false;
-
-  private state: ViewState = {
-    sourceNoteId: null,
-    sourceFilePath: null,
-    sourceTitle: null,
-    sourceContent: null,
-    recommendations: [],
-  };
+  private current?: Session;
+  private panel!: HTMLElement;
 
   constructor(
     leaf: WorkspaceLeaf,
-    recommendNotesUseCase: RecommendNotesUseCase,
-    settings: PKMPluginSettings,
-    onStatusChange?: StatusCallback,
-    connectionReasonService?: ConnectionReasonService | null,
-    addConnectionUseCase?: AddConnectionUseCase | null,
+    private readonly recommendNotesUseCase: RecommendNotesUseCase,
+    private readonly settings: PKMPluginSettings,
+    private readonly onStatusChange?: StatusCallback,
+    private readonly connectionReasonService?: ConnectionReasonService | null,
+    private readonly addConnectionUseCase?: AddConnectionUseCase | null,
   ) {
     super(leaf);
-    this.recommendNotesUseCase = recommendNotesUseCase;
-    this.settings = settings;
-    this.onStatusChange = onStatusChange;
-    this.connectionReasonService = connectionReasonService ?? null;
-    this.addConnectionUseCase = addConnectionUseCase ?? null;
   }
 
-  getViewType(): string {
-    return VIEW_TYPE_RECOMMENDATIONS;
-  }
-
-  getDisplayText(): string {
-    return 'Note Recommendations';
-  }
-
-  getIcon(): string {
-    return 'lightbulb';
-  }
+  getViewType(): string { return VIEW_TYPE_RECOMMENDATIONS; }
+  getDisplayText(): string { return 'Note Recommendations'; }
+  getIcon(): string { return 'lightbulb'; }
 
   async onOpen(): Promise<void> {
-    const container = this.containerEl.children[1];
-    container.empty();
-    container.addClass('pkm-recommendations-container');
-
-    const header = container.createEl('div', { cls: 'pkm-recommendations-header' });
+    this.contentEl.empty();
+    this.contentEl.addClass('pkm-recommendations-container');
+    const header = this.contentEl.createEl('div', { cls: 'pkm-recommendations-header' });
     header.createEl('h4', { text: 'Related Notes' });
-
-    const refreshBtn = header.createEl('button', { cls: 'pkm-refresh-btn' });
-    refreshBtn.setText('↻');
-    refreshBtn.setAttribute('aria-label', 'Refresh recommendations');
-    refreshBtn.addEventListener('click', () => this.refresh(true));
-
-    container.createEl('div', { cls: 'pkm-recommendations-content' });
-
-    await this.refresh();
+    const refresh = header.createEl('button', { cls: 'pkm-refresh-btn', text: '↻',
+      attr: { 'aria-label': '현재 노트의 추천 새로고침' } });
+    refresh.addEventListener('click', () => this.refresh(true));
+    this.panel = this.contentEl.createEl('div', { cls: 'pkm-recommendations-content' });
+    // Layout restoration alone must not initiate paid requests.
+    this.message('현재 노트의 추천을 보려면 새로고침하세요.');
   }
 
   async onClose(): Promise<void> {
-    this.state.sourceContent = null;
-    this.state.sourceNoteId = null;
-    this.state.sourceFilePath = null;
-    this.state.sourceTitle = null;
-    this.state.recommendations = [];
-    this.isLoading = false;
-    this.containerEl.children[1]?.empty();
+    this.current = undefined;
+    this.contentEl.empty();
   }
 
-  async refresh(forceRefresh = false): Promise<void> {
-    if (this.isLoading) return;
+  private message(text: string): void {
+    this.panel.createEl('div', { cls: 'pkm-recommendations-message', text });
+  }
 
-    const contentEl = this.containerEl.querySelector('.pkm-recommendations-content');
-    if (!contentEl) return;
-
-    this.isLoading = true;
-    this.onStatusChange?.('loading');
-    contentEl.empty();
-
-    const activeFile = this.app.workspace.getActiveFile();
-    if (!activeFile) {
-      this.showMessage(contentEl as HTMLElement, 'No note is currently open');
-      this.isLoading = false;
-      this.onStatusChange?.('ready');
-      return;
-    }
-
-    const noteId = this.extractNoteId(activeFile);
-
-    // Store source note info
+  async refresh(force = false, automatic = false): Promise<void> {
+    if (automatic && this.current?.pinned) return;
+    const file = this.app.workspace.getActiveFile();
     try {
-      const sourceContent = await this.app.vault.cachedRead(activeFile);
-      this.state.sourceNoteId = noteId;
-      this.state.sourceFilePath = activeFile.path;
-      this.state.sourceTitle = activeFile.basename;
-      this.state.sourceContent = sourceContent;
-    } catch {
-      this.showMessage(contentEl as HTMLElement, 'Failed to read current note');
-      this.isLoading = false;
+      if (!file) throw new NoteError('열려 있는 노트가 없습니다.');
+      const source = resolveNote(this.app.vault, this.settings.zettelkastenFolder, file.path);
+      if (force) this.connectionReasonService?.clearCacheForSource(generateNoteId(source.path));
+      const pinned = force && this.current?.source.file === file ? this.current.pinned : undefined;
+      if (pinned) checkPair(this.app.vault, this.settings.zettelkastenFolder, { source, target: pinned });
+      await this.display(source, pinned, !automatic);
+    } catch (error) {
+      this.current = undefined;
+      this.panel.empty();
+      this.message(error instanceof NoteError ? error.message : '추천을 불러오지 못했습니다.');
       this.onStatusChange?.('error');
-      return;
     }
+  }
 
-    this.showMessage(contentEl as HTMLElement, 'Loading recommendations...');
+  showDashboardPair(pair: NotePair): void {
+    checkPair(this.app.vault, this.settings.zettelkastenFolder, pair);
+    void this.display(pair.source, pair.target, true);
+  }
 
+  private async display(source: NoteRef, pinned: NoteRef | undefined, explicit: boolean): Promise<void> {
+    this.panel.empty();
+    this.panel.createEl('div', { cls: 'pkm-connection-source', text: '기록할 노트 · ' + source.path });
+    const session = { source, pinned, list: this.panel.createEl('ul', { cls: 'pkm-recommendations-list' }) };
+    this.current = session;
+    this.onStatusChange?.('loading');
+
+    // The selected pair must work even without a ranking, index or matching tags.
+    if (pinned) void this.analyze(this.renderRow(session, pinned));
     try {
       const response = await this.recommendNotesUseCase.execute({
-        sourceNoteId: noteId,
+        sourceNoteId: generateNoteId(source.path),
         maxResults: this.settings.maxRecommendations,
         useGraphConnections: this.settings.useGraphConnections,
         useSemanticSimilarity: this.settings.useSemanticSimilarity,
         semanticThreshold: this.settings.llm.semanticThreshold,
         minScore: this.settings.minScore,
       });
+      if (this.current !== session) return;
+      if (!response.success) throw new Error('Ranking unavailable');
 
-      contentEl.empty();
-
-      if (!response.success) {
-        this.showMessage(contentEl as HTMLElement, `Error: ${response.error}`);
-        this.onStatusChange?.('error');
-        return;
-      }
-
-      if (response.recommendations.length === 0) {
-        this.showMessage(contentEl as HTMLElement, 'No related notes found.');
-        this.onStatusChange?.(0);
-        return;
-      }
-
-      // Convert to enhanced recommendations
-      this.state.recommendations = response.recommendations.map((rec) => ({
-        ...rec,
-        connectionStatus: 'pending' as ConnectionStatus,
-        isAdded: false,
-      }));
-
-      this.renderRecommendations(contentEl as HTMLElement);
-      this.onStatusChange?.(response.recommendations.length);
-
-      // Start loading connection reasons in background
-      if (this.connectionReasonService?.isReady()) {
-        if (forceRefresh && this.state.sourceNoteId) {
-          this.connectionReasonService.clearCacheForSource(this.state.sourceNoteId);
+      const rows: Row[] = [];
+      for (const rec of response.recommendations) {
+        if (rec.filePath === pinned?.path || rec.filePath === source.path) continue;
+        let target;
+        try {
+          target = resolveNote(this.app.vault, this.settings.zettelkastenFolder, rec.filePath);
+        } catch {
+          continue; // Stale or out-of-scope index entry.
         }
-        void this.loadConnectionReasons();
+        rows.push(this.renderRow(session, target, rec));
       }
-    } catch (error) {
-      console.error('Failed to get recommendations:', error);
-      this.showMessage(contentEl as HTMLElement, 'Failed to load recommendations');
-      this.onStatusChange?.('error');
-    } finally {
-      this.isLoading = false;
-    }
-  }
-
-  private extractNoteId(file: TFile): string {
-    return generateNoteId(file.path);
-  }
-
-  private showMessage(container: HTMLElement, message: string): void {
-    container.empty();
-    const msgEl = container.createEl('div', { cls: 'pkm-recommendations-message' });
-    msgEl.setText(message);
-  }
-
-  /**
-   * Load connection reasons for all recommendations asynchronously
-   */
-  private async loadConnectionReasons(): Promise<void> {
-    if (!this.connectionReasonService || !this.state.sourceContent) return;
-
-    for (let i = 0; i < this.state.recommendations.length; i++) {
-      const rec = this.state.recommendations[i];
-
-      // Check cache first
-      const cached = this.connectionReasonService.getCachedReason(
-        this.state.sourceNoteId!,
-        rec.noteId,
-      );
-
-      if (cached) {
-        this.state.recommendations[i] = {
-          ...rec,
-          connection: cached,
-          connectionStatus: 'ready',
-        };
-        this.updateItemUI(i);
-        continue;
-      }
-
-      // Mark as loading
-      this.state.recommendations[i] = { ...rec, connectionStatus: 'loading' };
-      this.updateItemUI(i);
-
-      try {
-        // Load target note content
-        const targetContent = await this.loadNoteContent(rec.filePath);
-        if (!targetContent) {
-          this.state.recommendations[i] = { ...rec, connectionStatus: 'error' };
-          this.updateItemUI(i);
-          continue;
+      const count = rows.length + (pinned ? 1 : 0);
+      if (!count) this.message('관련 노트를 찾지 못했습니다.');
+      this.onStatusChange?.(count);
+      // A dashboard click requests analysis of just the selected pair.
+      if (explicit && !pinned && this.connectionReasonService?.isReady()) {
+        for (const row of rows) {
+          if (this.current !== session) break;
+          if (!row.connection && !row.busy) await this.analyze(row);
         }
-
-        const result = await this.connectionReasonService.generateConnectionReason(
-          this.state.sourceNoteId!,
-          this.state.sourceTitle!,
-          this.state.sourceContent!,
-          rec.noteId,
-          rec.title,
-          targetContent,
-        );
-
-        this.state.recommendations[i] = {
-          ...rec,
-          connection: result,
-          connectionStatus: 'ready',
-        };
-        this.updateItemUI(i);
-      } catch (error) {
-        console.error(`Failed to load connection reason for ${rec.noteId}:`, error);
-        this.state.recommendations[i] = { ...rec, connectionStatus: 'error' };
-        this.updateItemUI(i);
       }
-    }
-  }
-
-  private async loadNoteContent(filePath: string): Promise<string | null> {
-    const file = this.app.vault.getAbstractFileByPath(filePath);
-    if (!(file instanceof TFile)) return null;
-
-    try {
-      return await this.app.vault.cachedRead(file);
     } catch {
-      return null;
+      if (this.current !== session) return;
+      this.message('다른 추천을 불러오지 못했습니다.');
+      this.onStatusChange?.(pinned ? 1 : 'error');
     }
   }
 
-  private renderRecommendations(container: HTMLElement): void {
-    const listEl = container.createEl('ul', { cls: 'pkm-recommendations-list' });
-
-    for (let i = 0; i < this.state.recommendations.length; i++) {
-      this.renderRecommendationItem(listEl, i);
-    }
-  }
-
-  private renderRecommendationItem(listEl: HTMLElement, index: number): void {
-    const rec = this.state.recommendations[index];
-    const itemEl = listEl.createEl('li', {
-      cls: 'pkm-recommendation-item',
-      attr: { 'data-index': index.toString() },
+  private renderRow(session: Session, target: NoteRef, rec?: RecommendationItem): Row {
+    const item = session.list.createEl('li', { cls: 'pkm-recommendation-item' });
+    if (!rec) item.createEl('strong', { cls: 'pkm-dashboard-label', text: '대시보드에서 고른 후보' });
+    const header = item.createEl('div', { cls: 'pkm-recommendation-header' });
+    const title = header.createEl('a', {
+      cls: 'pkm-recommendation-title', text: target.file.basename, attr: { title: target.path },
     });
-
-    // Header row: title + score + add button
-    const headerEl = itemEl.createEl('div', { cls: 'pkm-recommendation-header' });
-
-    const titleEl = headerEl.createEl('a', {
-      cls: 'pkm-recommendation-title',
-      text: rec.title,
-    });
-    titleEl.addEventListener('click', () => this.openNote(rec.filePath));
-
-    const scoreEl = headerEl.createEl('span', {
-      cls: 'pkm-recommendation-score',
-      text: `${Math.round(rec.score * 100)}%`,
-    });
-    this.applyScoreStyle(scoreEl, rec.score);
-
-    // Add connection button
-    if (this.addConnectionUseCase) {
-      const addBtn = headerEl.createEl('button', {
-        cls: rec.isAdded ? 'pkm-add-connection-btn pkm-add-btn-disabled' : 'pkm-add-connection-btn',
-        text: rec.isAdded ? '✓' : '+',
-        attr: {
-          'aria-label': '연결 추가',
-          'data-index': index.toString(),
-        },
-      });
-
-      if (rec.isAdded) {
-        addBtn.disabled = true;
-      } else {
-        addBtn.addEventListener('click', () => this.handleAddConnection(index));
+    title.addEventListener('click', async () => {
+      if (this.current !== session) return;
+      try {
+        checkPair(this.app.vault, this.settings.zettelkastenFolder, { source: session.source, target });
+        await this.app.workspace.getLeaf().openFile(target.file);
+      } catch {
+        new Notice('대상 노트를 열 수 없습니다.');
       }
+    });
+    if (rec) {
+      const level = rec.score >= 0.7 ? 'high' : rec.score >= 0.4 ? 'medium' : 'low';
+      header.createEl('span', { cls: 'pkm-recommendation-score pkm-score-' + level,
+        text: Math.round(rec.score * 100) + '%' });
     }
-
-    // Connection classification row
-    const connectionEl = itemEl.createEl('div', { cls: 'pkm-recommendation-connection' });
-    this.renderConnectionStatus(connectionEl, rec);
-
-    // Original reasons row (shown when connection is not ready)
-    if (rec.reasons.length > 0 && rec.connectionStatus !== 'ready') {
-      const reasonsEl = itemEl.createEl('div', { cls: 'pkm-recommendation-reasons' });
-      for (const reason of rec.reasons) {
-        reasonsEl.createEl('span', { cls: 'pkm-recommendation-reason', text: reason });
-      }
+    const button = header.createEl('button', { cls: 'pkm-add-connection-btn', text: '연결',
+      attr: { 'aria-label': '연결 추가' } });
+    button.disabled = true;
+    const detail = item.createEl('div', { cls: 'pkm-recommendation-connection' });
+    const reasons = item.createEl('div', { cls: 'pkm-recommendation-reasons' });
+    for (const reason of rec?.reasons ?? []) {
+      reasons.createEl('span', { cls: 'pkm-recommendation-reason', text: reason });
     }
+    const row: Row = { session, pair: { source: session.source, target }, button, detail, reasons,
+      busy: false, added: false };
+    button.addEventListener('click', () => this.add(row));
+    this.analysisButton(row);
+    return row;
   }
 
-  private renderConnectionStatus(container: HTMLElement, rec: EnhancedRecommendation): void {
-    container.empty();
-
-    switch (rec.connectionStatus) {
-      case 'loading':
-        container.addClass('pkm-connection-loading');
-        container.createEl('span', {
-          cls: 'pkm-connection-spinner',
-          text: '분석 중...',
-        });
-        break;
-
-      case 'ready':
-        container.removeClass('pkm-connection-loading');
-        if (rec.connection) {
-          container.createEl('span', {
-            cls: `pkm-classification-badge pkm-classification-${this.getClassificationClass(rec.connection.classification)}`,
-            text: rec.connection.classification,
-          });
-          container.createEl('span', {
-            cls: 'pkm-connection-reason-text',
-            text: rec.connection.reason,
-          });
-        }
-        break;
-
-      case 'error':
-        container.removeClass('pkm-connection-loading');
-        container.createEl('span', {
-          cls: 'pkm-connection-error',
-          text: '분류 실패',
-        });
-        break;
-
-      case 'pending':
-        // Show nothing while pending
-        break;
-    }
+  private analysisButton(row: Row, error?: string): void {
+    row.detail.empty();
+    if (error) row.detail.createEl('span', { cls: 'pkm-connection-error', text: error });
+    row.detail.createEl('button', { text: error ? '다시 시도' : '사유 생성' })
+      .addEventListener('click', () => this.analyze(row));
   }
 
-  private getClassificationClass(classification: ConnectionClassificationType): string {
-    const classMap: Record<ConnectionClassificationType, string> = {
-      '상위 맥락': 'context',
-      '보충 설명': 'supplementary',
-      '적용 사례': 'application',
-      '비판 관점': 'critical',
-      '연결 직관': 'intuitive',
-    };
-    return classMap[classification] || 'default';
-  }
-
-  private updateItemUI(index: number): void {
-    const itemEl = this.containerEl.querySelector(`[data-index="${index}"]`);
-    if (!itemEl) return;
-
-    const rec = this.state.recommendations[index];
-
-    // Update connection status
-    const connectionEl = itemEl.querySelector('.pkm-recommendation-connection');
-    if (connectionEl) {
-      this.renderConnectionStatus(connectionEl as HTMLElement, rec);
-    }
-
-    // Update add button if needed
-    const addBtn = itemEl.querySelector('.pkm-add-connection-btn') as HTMLButtonElement | null;
-    if (addBtn && rec.isAdded) {
-      addBtn.disabled = true;
-      addBtn.addClass('pkm-add-btn-disabled');
-      addBtn.setText('✓');
-    }
-
-    // Hide original reasons if connection is ready
-    const reasonsEl = itemEl.querySelector('.pkm-recommendation-reasons');
-    if (reasonsEl && rec.connectionStatus === 'ready') {
-      reasonsEl.addClass('pkm-reasons-hidden');
-    }
-  }
-
-  private async handleAddConnection(index: number): Promise<void> {
-    if (!this.addConnectionUseCase || !this.state.sourceFilePath) {
-      new Notice('연결 추가 기능을 사용할 수 없습니다.');
+  private async analyze(row: Row): Promise<void> {
+    if (row.session !== this.current || row.busy || row.connection) return;
+    const service = this.connectionReasonService;
+    if (!service?.isReady()) {
+      this.analysisButton(row, '의미 분석 설정과 API 키를 확인하세요.');
       return;
     }
-
-    const rec = this.state.recommendations[index];
-
-    // Use generated connection or default
-    const classification = rec.connection?.classification ?? '연결 직관';
-    const reason = rec.connection?.reason ?? '관련 주제로 연결됨';
-
+    row.busy = true;
+    row.detail.empty();
+    row.detail.createEl('span', { cls: 'pkm-connection-spinner', text: '분석 중...' });
+    const { source, target } = row.pair;
+    const verify = () => checkPair(this.app.vault, this.settings.zettelkastenFolder, row.pair);
     try {
-      const result = await this.addConnectionUseCase.execute({
-        sourceFilePath: this.state.sourceFilePath,
-        targetNoteId: rec.noteId,
-        targetTitle: rec.title,
-        classification,
-        reason,
-      });
-
-      if (result.success) {
-        new Notice(result.message);
-        // Mark as added
-        this.state.recommendations[index] = { ...rec, isAdded: true };
-        this.updateItemUI(index);
-      } else {
-        new Notice(result.message);
-      }
+      verify();
+      const [from, to] = await Promise.all([source, target].map(ref => this.app.vault.cachedRead(ref.file)));
+      if (row.session !== this.current) return;
+      verify();
+      if (!from.trim() || !to.trim()) throw new NoteError('노트 본문이 비어 있습니다.');
+      const result = await service.generateConnectionReason(
+        generateNoteId(source.path), source.file.basename, from,
+        generateNoteId(target.path), target.file.basename, to,
+        () => {
+          verify();
+          return row.session === this.current;
+        },
+      );
+      if (row.session !== this.current) return;
+      verify();
+      row.connection = { ...result };
+      row.reasons.addClass('pkm-reasons-hidden');
+      this.showReason(row);
     } catch (error) {
-      console.error('Failed to add connection:', error);
-      new Notice('연결 추가 실패');
+      if (row.session === this.current) {
+        this.analysisButton(row, error instanceof NoteError ? error.message : '분류와 사유 생성에 실패했습니다.');
+      }
+    } finally {
+      row.busy = false;
     }
   }
 
-  private applyScoreStyle(el: HTMLElement, score: number): void {
-    if (score >= 0.7) {
-      el.addClass('pkm-score-high');
-    } else if (score >= 0.4) {
-      el.addClass('pkm-score-medium');
-    } else {
-      el.addClass('pkm-score-low');
+  private showReason(row: Row): void {
+    const { connection, detail } = row;
+    if (!connection) return;
+    detail.empty();
+    const classes: Record<ConnectionClassificationType, string> = {
+      '상위 맥락': 'context', '보충 설명': 'supplementary', '적용 사례': 'application',
+      '비판 관점': 'critical', '연결 직관': 'intuitive',
+    };
+    detail.createEl('span', { cls: 'pkm-classification-badge pkm-classification-' + classes[connection.classification],
+      text: connection.classification });
+    detail.createEl('span', { cls: 'pkm-connection-reason-text', text: connection.reason });
+    row.button.disabled = row.added || !this.addConnectionUseCase;
+    if (!row.added) {
+      detail.createEl('button', { text: '수정' }).addEventListener('click', () => this.edit(row));
     }
   }
 
-  private async openNote(filePath: string): Promise<void> {
-    const file = this.app.vault.getAbstractFileByPath(filePath);
-    if (file instanceof TFile) {
-      await this.app.workspace.getLeaf().openFile(file);
+  private edit(row: Row): void {
+    const { connection, detail } = row;
+    if (!connection || row.busy || row.added) return;
+    detail.empty();
+    const form = detail.createEl('div', { cls: 'pkm-reason-editor' });
+    const select = form.createEl('select', { attr: { 'aria-label': '연결 분류' } });
+    for (const value of ConnectionClassification.getValidTypes()) select.createEl('option', { text: value });
+    select.value = connection.classification;
+    if (isWiki(this.app.vault, row.pair.source.path)) {
+      form.createEl('small', { text: '위키에는 분류를 제외하고 사유만 기록합니다.' });
+    }
+    const input = form.createEl('textarea', { attr: { 'aria-label': '연결 사유', maxlength: '300' } });
+    input.value = connection.reason;
+    row.button.disabled = true;
+    form.createEl('button', { text: '적용' }).addEventListener('click', () => {
+      if (!ConnectionClassification.isValidClassificationType(select.value) || !input.value.trim()) {
+        new Notice('분류와 사유를 입력하세요.');
+        return;
+      }
+      row.connection = { classification: select.value, reason: input.value.trim() };
+      this.showReason(row);
+    });
+    form.createEl('button', { text: '취소' }).addEventListener('click', () => this.showReason(row));
+  }
+
+  private async add(row: Row): Promise<void> {
+    if (row.session !== this.current || row.busy || row.added || row.button.disabled ||
+        !row.connection || !this.addConnectionUseCase) return;
+    row.busy = true;
+    row.button.disabled = true;
+    try {
+      const result = await this.addConnectionUseCase.execute({ ...row.pair, ...row.connection });
+      new Notice(result.message);
+      row.added = result.success || !!result.alreadyExists;
+      if (row.added) {
+        row.button.addClass('pkm-add-btn-disabled');
+        row.button.setText(result.success ? '연결됨' : '기존 연결');
+      }
+    } finally {
+      row.busy = false;
+      if (this.current === row.session) this.showReason(row);
     }
   }
 }

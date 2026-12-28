@@ -26,7 +26,7 @@ import { generateNoteId } from '../../domain/utils/note-id.js';
  */
 export class VaultAdapter implements INoteRepository {
   private readonly app: App;
-  private readonly basePath: string;
+  private basePath: string;
 
   /**
    * Create a new VaultAdapter
@@ -37,6 +37,10 @@ export class VaultAdapter implements INoteRepository {
   constructor(app: App, basePath: string) {
     this.app = app;
     this.basePath = basePath;
+  }
+
+  setBasePath(folder: string): void {
+    this.basePath = folder;
   }
 
   /**
@@ -192,7 +196,7 @@ export class VaultAdapter implements INoteRepository {
       .getFiles()
       .filter(
         (file) =>
-          file.path.startsWith(normalizedBasePath) && file.extension === 'md',
+          file.path.startsWith(normalizedBasePath + '/') && file.extension === 'md',
       );
   }
 

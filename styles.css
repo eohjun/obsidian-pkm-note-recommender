@@ -160,7 +160,8 @@
   color: var(--text-on-accent);
   border: none;
   border-radius: 4px;
-  width: 22px;
+  width: auto;
+  padding: 0 7px;
   height: 22px;
   font-size: 14px;
   font-weight: bold;
@@ -194,6 +195,7 @@
   gap: 6px;
   margin-top: 4px;
   min-height: 20px;
+  flex-wrap: wrap;
 }
 
 .pkm-connection-loading {
@@ -256,10 +258,41 @@
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  min-width: 9em;
   flex: 1;
 }
 
 /* Hide original reasons when connection is ready */
 .pkm-reasons-hidden {
   display: none;
+}
+
+.pkm-connection-source,
+.pkm-dashboard-label {
+  display: block;
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+  margin-bottom: 6px;
+}
+
+.pkm-dashboard-label {
+  color: var(--text-accent);
+}
+
+.pkm-recommendation-connection button {
+  font-size: var(--font-ui-smaller);
+  padding: 2px 6px;
+  height: auto;
+}
+
+.pkm-reason-editor {
+  width: 100%;
+}
+
+.pkm-reason-editor textarea {
+  width: 100%;
+  min-height: 6em;
+  margin: 6px 0;
+  display: block;
 }
