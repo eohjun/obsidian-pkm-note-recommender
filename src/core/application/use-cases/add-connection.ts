@@ -12,6 +12,8 @@ export interface AddConnectionResponse {
 }
 
 export class AddConnectionUseCase {
+  private readonly saving = new WeakMap<TFile, Promise<AddConnectionResponse>>();
+
   constructor(
     private readonly app: App,
     private readonly settings: { zettelkastenFolder: string },
@@ -53,6 +55,19 @@ export class AddConnectionUseCase {
   }
 
   async execute(request: AddConnectionRequest): Promise<AddConnectionResponse> {
+    // A second click can arrive before the first MarkdownView.save resolves.
+    const file = request.source.file;
+    const previous = this.saving.get(file);
+    const current = previous ? previous.then(() => this.connect(request)) : this.connect(request);
+    this.saving.set(file, current);
+    try {
+      return await current;
+    } finally {
+      if (this.saving.get(file) === current) this.saving.delete(file);
+    }
+  }
+
+  private async connect(request: AddConnectionRequest): Promise<AddConnectionResponse> {
     const { source, target } = request;
     const { vault, metadataCache } = this.app;
     const verify = () => checkPair(vault, this.settings.zettelkastenFolder, request);
@@ -83,13 +98,27 @@ export class AddConnectionUseCase {
         if (!editors.length || editors.some(editor => editor.getValue().replace(/\r\n/g, '\n') !== disk)) {
           throw new NoteError('편집 중인 내용과 파일이 다릅니다. 저장 후 다시 연결하세요.');
         }
-        // A synchronous editor change participates in undo and the host's save queue.
-        const editor = editors[0];
+        // Saving one view does not wait for an independent buffer to reload.
+        if (editors.length > 1) {
+          throw new NoteError('같은 노트가 여러 편집기에 열려 있습니다. 한 곳만 남긴 뒤 연결하세요.');
+        }
+        const { workspace } = this.app;
+        const view = [workspace.activeEditor, ...workspace.getLeavesOfType('markdown').map(leaf => leaf.view)]
+          .find((v): v is MarkdownView => v instanceof MarkdownView && v.file === source.file &&
+            v.getMode() === 'source' && v.editor === editors[0]);
+        if (!view) throw new NoteError('저장할 편집기를 확인할 수 없습니다. 원본 노트를 편집 모드로 여세요.');
+        const editor = view.editor;
         const content = editor.getValue();
         const edit = plan(content);
         editor.replaceRange(edit.text, editor.offsetToPos(edit.offset));
-        if (editor.getValue() !== content.slice(0, edit.offset) + edit.text + content.slice(edit.offset)) {
+        const expected = content.slice(0, edit.offset) + edit.text + content.slice(edit.offset);
+        if (editor.getValue() !== expected) {
           throw new NoteError('편집기에서 연결 결과를 확인할 수 없습니다. 원본을 확인하세요.');
+        }
+        await view.save();
+        verify();
+        if ((await vault.read(source.file)).replace(/\r\n/g, '\n') !== expected.replace(/\r\n/g, '\n')) {
+          throw new NoteError('연결 저장 결과를 확인할 수 없습니다. 원본을 확인하세요.');
         }
       } else {
         await vault.process(source.file, content => {

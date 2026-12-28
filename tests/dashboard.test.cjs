@@ -454,10 +454,7 @@ test('unsaved editor text is not overwritten and saving allows the same button t
   await d.send();
   const draft = 'draft not yet saved';
   const editor = mockEditor(draft);
-  const view = Object.assign(new host.MarkdownView(), { file: d.source,
-    getMode: () => 'source', editor });
-  const leaves = d.app.workspace.getLeavesOfType;
-  d.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }] : leaves(type);
+  openSource(d, editor);
   const button = d.find('.pkm-add-connection-btn');
   await button.click();
   assert.equal(d.writes.length, 0);
@@ -702,9 +699,7 @@ test('3.1 insert into the live editor without starting a competing full-file wri
   await d.start();
   await d.send();
   const editor = mockEditor(d.source.body);
-  const view = Object.assign(new host.MarkdownView(), { file: d.source, getMode: () => 'source', editor });
-  const leaves = d.app.workspace.getLeavesOfType;
-  d.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }] : leaves(type);
+  openSource(d, editor);
   await d.find('.pkm-add-connection-btn').click();
   editor.replaceRange('typing', 0);
   assert.equal(d.writes.length, 0);
@@ -785,7 +780,7 @@ test('an editor rejecting changes cannot yield a false success or a fallback dis
   await d.start();
   await d.send();
   const editor = { ...mockEditor(d.source.body), replaceRange() {} };
-  d.app.workspace.activeEditor = { file: d.source, editor };
+  d.app.workspace.activeEditor = openSource(d, editor);
   const button = d.find('.pkm-add-connection-btn');
   await button.click();
   assert.equal(button.disabled, false);
@@ -923,4 +918,87 @@ test('analysis failure leaves the existing link notice and retry available', asy
   assert.ok(d.text('다시 시도'));
   assert.equal(d.writes.length, 0);
   assert.equal(d.source.body, oldReason);
+});
+
+function openSource(d, editor = mockEditor(d.source.body)) {
+  const view = Object.assign(new host.MarkdownView(), {
+    file: d.source, editor, getMode: () => 'source',
+    save: async () => { d.source.body = editor.getValue(); },
+  });
+  const leaves = d.app.workspace.getLeavesOfType;
+  d.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }, ...leaves(type)] : leaves(type);
+  return view;
+}
+
+test('success waits for editor save and a second connection can immediately follow', async () => {
+  const d = dashboard();
+  await d.start();
+  rankedPair(d);
+  await d.plugin.activateView();
+  const view = openSource(d);
+  d.app.workspace.activeEditor = view;
+  const saving = Promise.withResolvers();
+  const saved = view.save;
+  view.save = async () => { await saving.promise; await saved(); };
+  const [a, b] = d.find('.pkm-recommendations-list').children.map(el => el.querySelector('.pkm-add-connection-btn'));
+  const first = a.click();
+  await tick();
+  assert.equal(notices.length, 0);
+  assert.equal(d.source.body, 'source text');
+  const second = b.click();
+  await tick();
+  saving.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(notices, ['연결을 추가했습니다.', '연결을 추가했습니다.']);
+  assert.equal(d.source.body, view.editor.getValue());
+  assert.ok(d.source.body.includes('[[' + d.target.basename + ']]'));
+  assert.ok(d.source.body.includes('[[' + d.other.basename + ']]'));
+});
+
+test('prefer the active view when two leaves share the same editor', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const active = openSource(d);
+  d.app.workspace.activeEditor = active;
+  const other = openSource(d, active.editor);
+  other.save = async () => assert.fail('inactive view saved');
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(d.source.body, active.editor.getValue());
+  assert.ok(d.source.body.includes(line));
+});
+
+test('independent editor buffers for one file are refused before either is changed', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const active = openSource(d);
+  d.app.workspace.activeEditor = active;
+  const other = openSource(d);
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(active.editor.getValue(), 'source text');
+  assert.equal(other.editor.getValue(), 'source text');
+  assert.equal(d.source.body, 'source text');
+  assert.match(notices.at(-1), /여러 편집기/);
+});
+
+for (const wiki of [false, true]) {
+  test('a horizontal rule ends the related section before trailing text, wiki=' + wiki, async () => {
+    const first = (wiki ? '## 관련 문서' : heading) + '\n\n- [[Other]]\n  - child';
+    const tail = '\n\n---\n\nfooter\n\n## Next';
+    const d = await connectBody(first + tail, wiki ? 'investment' : 'secondbrain');
+    assert.equal(d.source.body, first + '\n' + (wiki ? wikiLine : line) + tail);
+  });
+}
+
+test('a save that leaves the disk unchanged never reports success', async () => {
+  const d = dashboard();
+  await d.start();
+  await d.send();
+  const view = openSource(d);
+  view.save = async () => {};
+  await d.find('.pkm-add-connection-btn').click();
+  assert.match(notices.at(-1), /저장 결과를 확인할 수 없/);
+  assert.equal(d.source.body, 'source text');
+  assert.equal(d.find('.pkm-add-connection-btn').disabled, false);
 });

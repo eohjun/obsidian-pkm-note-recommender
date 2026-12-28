@@ -101,17 +101,18 @@ export function planConnection(content: string, line: string, wiki: boolean,
   isTarget: (path: string) => boolean): Insertion {
   const text = content.replace(/\r\n/g, '\n');
   const root = parseUnlinked(text, isTarget);
-  const headings: SyntaxNode[] = [];
+  const boundaries: SyntaxNode[] = [];
   for (let node = root.firstChild; node; node = node.nextSibling) {
-    if (node.name.startsWith('ATXHeading') || node.name.startsWith('SetextHeading')) headings.push(node);
+    if (node.name.startsWith('ATXHeading') || node.name.startsWith('SetextHeading') ||
+        node.name === 'HorizontalRule') boundaries.push(node);
   }
   const title = (node: SyntaxNode) => text.slice(node.from, node.to).trimEnd();
   const section = wiki
-    ? headings.find(h => /^##\s+관련\s+(개념|문서|항목|페이지|주제)$/.test(title(h))) ??
-      headings.find(h => /^##\s+관련\s+/.test(title(h)))
-    : headings.find(h => title(h) === CONNECTED);
-  const next = section ? headings[headings.indexOf(section) + 1]
-    : headings.find(h => wiki ? /^## (출처|History)$/.test(title(h)) : title(h) === '### 🏷️ 관련 태그');
+    ? boundaries.find(h => /^##\s+관련\s+(개념|문서|항목|페이지|주제)$/.test(title(h))) ??
+      boundaries.find(h => /^##\s+관련\s+/.test(title(h)))
+    : boundaries.find(h => title(h) === CONNECTED);
+  const next = section ? boundaries[boundaries.indexOf(section) + 1]
+    : boundaries.find(h => wiki ? /^## (출처|History)$/.test(title(h)) : title(h) === '### 🏷️ 관련 태그');
   const rule = root.lastChild?.name === 'HorizontalRule' ? root.lastChild : null;
   const boundary = next ?? rule;
   const last = boundary ? boundary.prevSibling : root.lastChild;
