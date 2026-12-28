@@ -1,4 +1,4 @@
-import { DuplicateLink, planConnection } from './connection-markdown.js';
+import { DuplicateLink, parseUnlinked, planConnection } from './connection-markdown.js';
 import { MarkdownView, type App, type Editor, type MarkdownFileInfo, type TFile } from 'obsidian';
 import { checkPair, isWiki, NoteError, type NotePair } from '../../adapters/obsidian/note-pair.js';
 import { ConnectionClassification, type ConnectionClassificationProps } from '../../domain/value-objects/connection-classification.js';
@@ -31,6 +31,25 @@ export class AddConnectionUseCase {
     collect(workspace.activeEditor);
     this.embeddedEditors().forEach(collect);
     return [...editors];
+  }
+
+  // An early click checks only. A completion arriving during this read never
+  // upgrades that click into permission to write the newly generated reason.
+  async checkOnly(pair: NotePair): Promise<string> {
+    const { vault, metadataCache } = this.app;
+    try {
+      checkPair(vault, this.settings.zettelkastenFolder, pair);
+      const disk = await vault.read(pair.source.file);
+      checkPair(vault, this.settings.zettelkastenFolder, pair);
+      const contents = new Set([disk, ...this.editorsFor(pair.source.file).map(editor => editor.getValue())]);
+      for (const content of contents) {
+        parseUnlinked(content.replace(/\r\n/g, '\n'),
+          path => metadataCache.getFirstLinkpathDest(path, pair.source.path) === pair.target.file);
+      }
+      return '분류와 사유를 확인한 뒤 다시 연결하세요.';
+    } catch (error) {
+      return error instanceof NoteError ? error.message : '기존 연결을 확인할 수 없습니다.';
+    }
   }
 
   async execute(request: AddConnectionRequest): Promise<AddConnectionResponse> {

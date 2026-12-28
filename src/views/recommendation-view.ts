@@ -178,7 +178,6 @@ export class RecommendationView extends ItemView {
     }
     const button = header.createEl('button', { cls: 'pkm-add-connection-btn', text: '연결',
       attr: { 'aria-label': '연결 추가' } });
-    button.disabled = true;
     const detail = item.createEl('div', { cls: 'pkm-recommendation-connection' });
     const reasons = item.createEl('div', { cls: 'pkm-recommendation-reasons' });
     for (const reason of rec?.reasons ?? []) {
@@ -192,6 +191,7 @@ export class RecommendationView extends ItemView {
   }
 
   private analysisButton(row: Row, error?: string): void {
+    row.button.disabled = !this.addConnectionUseCase;
     row.detail.empty();
     if (error) row.detail.createEl('span', { cls: 'pkm-connection-error', text: error });
     row.detail.createEl('button', { text: error ? '다시 시도' : '사유 생성' })
@@ -291,25 +291,31 @@ export class RecommendationView extends ItemView {
   }
 
   private async add(row: Row): Promise<void> {
-    if (row.session !== this.current || row.busy || row.added || row.button.disabled ||
-        !row.connection || !this.addConnectionUseCase) return;
+    if (row.session !== this.current || row.added || row.button.disabled || !this.addConnectionUseCase) return;
+    if (!row.connection) {
+      const message = await this.addConnectionUseCase.checkOnly(row.pair);
+      if (row.session === this.current) new Notice(message);
+      return;
+    }
+    if (row.busy) return;
     row.busy = true;
     row.button.disabled = true;
     try {
       const result = await this.addConnectionUseCase.execute({ ...row.pair, ...row.connection });
       new Notice(result.message);
-      row.added = result.success || !!result.alreadyExists;
+      row.added = result.success;
+      if ((row.added || result.alreadyExists) && row.session.pinned === row.pair.target) {
+        row.session.pinned = undefined;
+        if (row.session.release) row.session.release.hidden = true;
+      }
       if (row.added) {
-        if (row.session.pinned === row.pair.target) {
-          row.session.pinned = undefined;
-          if (row.session.release) row.session.release.hidden = true;
-        }
         row.button.addClass('pkm-add-btn-disabled');
-        row.button.setText(result.success ? '연결됨' : '기존 연결');
+        row.button.setText('연결됨');
       }
     } finally {
       row.busy = false;
-      if (this.current === row.session) this.showReason(row);
+      row.button.disabled = row.added;
+      if (row.added && this.current === row.session) this.showReason(row);
     }
   }
 }

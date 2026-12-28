@@ -56,7 +56,10 @@ function markdownPath(text: string, link: SyntaxNode): string | undefined {
   }
 }
 
-function parseBody(text: string, check: (path?: string) => void) {
+export function parseUnlinked(text: string, isTarget: (path: string) => boolean): SyntaxNode {
+  const check = (path?: string) => {
+    if (path && isTarget(path)) throw new DuplicateLink('이미 연결된 노트입니다.');
+  };
   // A rule alone is not metadata. Keep empty or comment-only headers intact.
   const header = /^\uFEFF?---[ \t]*\n((?:.*\n)*?)---[ \t]*(?:\n|$)/.exec(text);
   const firstKey = header?.[1].split('\n').find(row => row.trim() && !row.startsWith('#'));
@@ -97,9 +100,7 @@ const CONNECTED = '### 🔗 연결된 노트';
 export function planConnection(content: string, line: string, wiki: boolean,
   isTarget: (path: string) => boolean): Insertion {
   const text = content.replace(/\r\n/g, '\n');
-  const root = parseBody(text, path => {
-    if (path && isTarget(path)) throw new DuplicateLink('이미 연결된 노트입니다.');
-  });
+  const root = parseUnlinked(text, isTarget);
   const headings: SyntaxNode[] = [];
   for (let node = root.firstChild; node; node = node.nextSibling) {
     if (node.name.startsWith('ATXHeading') || node.name.startsWith('SetextHeading')) headings.push(node);

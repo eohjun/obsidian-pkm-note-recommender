@@ -360,8 +360,8 @@ test('failed, invalid and old fallback results cannot be written or cached and c
   const button = d.find('.pkm-add-connection-btn');
   const failures = invalid.length + 1;
   for (let i = 0; i < failures; i++) {
-    assert.equal(button.disabled, true);
-    await button.listeners.click();
+    await button.click();
+    assert.match(notices.at(-1), /분류와 사유를 확인/);
     assert.equal(d.writes.length, 0);
     assert.equal(service.getCacheStats().size, 0);
     assert.ok(d.find('.pkm-connection-error'));
@@ -377,7 +377,9 @@ test('missing provider can be fixed without discarding the selected pair', async
   const d = dashboard();
   await d.start(null);
   await d.send();
-  assert.equal(d.find('.pkm-add-connection-btn').disabled, true);
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(d.writes.length, 0);
+  assert.match(notices.at(-1), /분류와 사유를 확인/);
   assert.match(d.find('.pkm-connection-error').text, /API/);
   d.plugin.connectionReasonService.setProvider({ generateCompletion: async () => ({ text: JSON.stringify(result) }) });
   await d.text('다시 시도').click();
@@ -806,4 +808,119 @@ test('a dashboard selection takes priority over an earlier delayed show command'
   await tick();
   assert.equal(d.prompts.length, 1);
   assert.ok(d.find('.pkm-dashboard-label'));
+});
+
+function rankedPair(d) {
+  d.plugin.settings.useSemanticSimilarity = true;
+  d.plugin.recommendNotesUseCase.setEmbeddingService({
+    isReady: () => true,
+    findSimilarNotes: async () => [
+      { noteId: generateNoteId(d.other.path), similarity: 0.73 },
+      { noteId: generateNoteId(d.target.path), similarity: 0.91 },
+    ],
+  });
+  return () => d.find('.pkm-recommendations-list').children.map(item => [
+    item.querySelector('.pkm-recommendation-title').text,
+    item.querySelector('.pkm-recommendation-score').text,
+  ]);
+}
+
+const oldReason = 'source text\n\n' + heading + '\n- [[대상 + 10%]] • 보충 설명 — 원래 작성한 사유\n';
+
+test('ordinary ranking and scores are identical before and after a link is added', async () => {
+  const d = dashboard();
+  await d.start(null);
+  const ranked = rankedPair(d);
+  await d.plugin.activateView();
+  const before = ranked();
+  assert.deepEqual(before, [[d.target.basename, '91%'], [d.other.basename, '73%']]);
+  d.source.body = oldReason;
+  await d.plugin.activateView();
+  assert.deepEqual(ranked(), before);
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
+  assert.equal(d.source.body, oldReason);
+  assert.equal(d.prompts.length + d.writes.length, 0);
+});
+
+test('an existing link can be checked during automatic analysis without interrupting comparison', async () => {
+  const d = dashboard();
+  d.source.body = oldReason;
+  const wait = Promise.withResolvers();
+  await d.start(({ prompt }) => prompt.includes('target text') ? wait.promise : { text: JSON.stringify(result) });
+  const ranked = rankedPair(d);
+  const ranking = d.plugin.activateView();
+  await tick();
+  assert.deepEqual(ranked(), [[d.target.basename, '91%'], [d.other.basename, '73%']]);
+  assert.equal(d.prompts.length, 1);
+  assert.ok(d.prompts[0].includes('target text'));
+  const button = d.find('.pkm-add-connection-btn');
+  await button.click();
+  assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
+  assert.ok(d.find('.pkm-connection-spinner'));
+  wait.resolve({ text: JSON.stringify(result) });
+  await ranking;
+  assert.equal(d.prompts.length, 2);
+  assert.ok(d.prompts[1].includes('other text'));
+  assert.equal(d.find('.pkm-classification-badge').text, result.classification);
+  assert.equal(d.find('.pkm-connection-reason-text').text, result.reason);
+  await button.click();
+  assert.equal(notices.length, 2);
+  assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
+  assert.equal(d.find('.pkm-classification-badge').text, result.classification);
+  assert.equal(d.find('.pkm-connection-reason-text').text, result.reason);
+  assert.equal(d.source.body, oldReason);
+  assert.equal(d.writes.length, 0);
+});
+
+test('a queued existing recommendation still receives its automatic analysis after a duplicate notice', async () => {
+  const d = dashboard();
+  const original = 'source text\n[[' + d.other.basename + '#heading|alias]] — 원래 사유';
+  d.source.body = original;
+  const wait = Promise.withResolvers();
+  await d.start(() => wait.promise);
+  rankedPair(d);
+  const ranking = d.plugin.activateView();
+  await tick();
+  const second = d.find('.pkm-recommendations-list').children[1];
+  await second.querySelector('.pkm-add-connection-btn').click();
+  assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
+  assert.equal(d.prompts.length, 1);
+  wait.resolve({ text: JSON.stringify(result) });
+  await ranking;
+  assert.equal(d.prompts.length, 2);
+  assert.equal(second.querySelector('.pkm-connection-reason-text').text, result.reason);
+  assert.equal(d.source.body, original);
+  assert.equal(d.writes.length, 0);
+});
+
+test('an early click cannot commit a reason generated while the check is reading', async () => {
+  const d = dashboard();
+  const reason = Promise.withResolvers();
+  await d.start(() => reason.promise);
+  await d.send();
+  const read = Promise.withResolvers();
+  d.app.vault.read = () => read.promise;
+  const button = d.find('.pkm-add-connection-btn');
+  const checking = button.click();
+  reason.resolve({ text: JSON.stringify(result) });
+  await tick();
+  assert.equal(d.find('.pkm-connection-reason-text').text, result.reason);
+  read.resolve(d.source.body);
+  await checking;
+  assert.equal(d.writes.length, 0);
+  await button.click();
+  assert.deepEqual(d.writes, [d.source]);
+});
+
+test('analysis failure leaves the existing link notice and retry available', async () => {
+  const d = dashboard();
+  d.source.body = oldReason;
+  await d.start(async () => { throw new Error('offline'); });
+  await d.send();
+  await d.find('.pkm-add-connection-btn').click();
+  assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
+  assert.ok(d.text('다시 시도'));
+  assert.equal(d.writes.length, 0);
+  assert.equal(d.source.body, oldReason);
 });
