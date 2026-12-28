@@ -6,7 +6,7 @@
  * - Add connection button (+) for each recommendation
  */
 
-import { ItemView, Notice, type WorkspaceLeaf, type TFile } from 'obsidian';
+import { ItemView, Notice, type WorkspaceLeaf, TFile } from 'obsidian';
 import type {
   RecommendNotesUseCase,
   RecommendationItem,
@@ -236,7 +236,7 @@ export class RecommendationView extends ItemView {
 
       try {
         // Load target note content
-        const targetContent = await this.loadNoteContent(rec.noteId);
+        const targetContent = await this.loadNoteContent(rec.filePath);
         if (!targetContent) {
           this.state.recommendations[i] = { ...rec, connectionStatus: 'error' };
           this.updateItemUI(i);
@@ -266,10 +266,9 @@ export class RecommendationView extends ItemView {
     }
   }
 
-  private async loadNoteContent(noteId: string): Promise<string | null> {
-    const files = this.app.vault.getFiles();
-    const file = files.find((f) => f.basename.startsWith(noteId));
-    if (!file) return null;
+  private async loadNoteContent(filePath: string): Promise<string | null> {
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(file instanceof TFile)) return null;
 
     try {
       return await this.app.vault.cachedRead(file);
@@ -300,7 +299,7 @@ export class RecommendationView extends ItemView {
       cls: 'pkm-recommendation-title',
       text: rec.title,
     });
-    titleEl.addEventListener('click', () => this.openNote(rec.noteId));
+    titleEl.addEventListener('click', () => this.openNote(rec.filePath));
 
     const scoreEl = headerEl.createEl('span', {
       cls: 'pkm-recommendation-score',
@@ -462,10 +461,9 @@ export class RecommendationView extends ItemView {
     }
   }
 
-  private async openNote(noteId: string): Promise<void> {
-    const files = this.app.vault.getFiles();
-    const file = files.find((f) => f.basename.startsWith(noteId));
-    if (file) {
+  private async openNote(filePath: string): Promise<void> {
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    if (file instanceof TFile) {
       await this.app.workspace.getLeaf().openFile(file);
     }
   }
