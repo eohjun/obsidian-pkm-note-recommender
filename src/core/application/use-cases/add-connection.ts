@@ -127,11 +127,11 @@ export class AddConnectionUseCase {
           return content.slice(0, edit.offset) + edit.text + content.slice(edit.offset);
         });
       }
-      return { success: true, message: '연결을 추가했습니다.' };
+      return { success: true, message: `연결 추가됨: ${target.file.basename}` };
     } catch (error) {
       return {
         success: false,
-        message: error instanceof NoteError ? error.message : '연결을 추가하지 못했습니다.',
+        message: error instanceof NoteError ? error.message : '연결 추가 실패',
         alreadyExists: error instanceof DuplicateLink,
       };
     }

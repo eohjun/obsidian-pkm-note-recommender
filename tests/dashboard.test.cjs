@@ -24,9 +24,11 @@ class Element {
   }
   createEl(tag, options) {
     const el = new Element(tag, options);
+    el.parent = this;
     this.children.push(el);
     return el;
   }
+  remove() { this.parent.children = this.parent.children.filter(el => el !== this); }
   addClass(cls) { this.classes.add(cls); }
   removeClass(cls) { this.classes.delete(cls); }
   empty() { this.children = []; this.text = ''; }
@@ -135,8 +137,13 @@ test('clicking the recommendation opens the exact target', async () => {
 
 test('the add button uses the generated reason', async () => {
   const { adds, find } = await regular();
-  await find('.pkm-add-connection-btn').click();
+  const button = find('.pkm-add-connection-btn');
+  assert.equal(button.text, '+');
+  assert.equal(button.attr['aria-label'], 'Add connection');
+  await button.click();
   assert.equal(adds[0]?.reason, result.reason);
+  assert.equal(button.text, '✓');
+  assert.equal(button.disabled, true);
 });
 
 const { default: Plugin } = load(process.env.TEST_BUNDLE ? 'main.js' : 'src/main.ts');
@@ -205,6 +212,47 @@ function dashboard(name = 'secondbrain') {
   };
 }
 
+test('ordinary recommendations show the source only while another note is active', async () => {
+  const d = dashboard();
+  await d.start(null);
+  d.plugin.settings.autoShowRecommendations = false;
+  rankedPair(d);
+  await d.plugin.activateView();
+  assert.equal(d.find('.pkm-refresh-btn').attr['aria-label'], 'Refresh recommendations');
+  const source = d.find('.pkm-connection-source');
+  assert.equal(source.hidden, true);
+  assert.ok(d.text('Write').classes.has('pkm-row-action'));
+  assert.ok(d.text('Generate').classes.has('pkm-row-action'));
+  await d.find('.pkm-recommendation-title').click();
+  assert.equal(source.hidden, false);
+  assert.equal(source.text, 'Source · ' + d.source.path);
+  await d.app.workspace.getLeaf().openFile(d.source);
+  assert.equal(source.hidden, true);
+  assert.equal(d.prompts.length, 0);
+});
+
+test('the panel uses English while a URI rejection uses a Korean notice', async () => {
+  const d = dashboard();
+  await d.start(null);
+  d.app.workspace.active = new TFile('Other/Note.md', '');
+  await d.plugin.activateView();
+  assert.ok(d.text('Outside the configured notes folder.'));
+  await d.send({ source: d.app.workspace.active.path });
+  assert.equal(notices.at(-1), '설정한 노트 폴더 밖의 경로입니다.');
+  d.app.workspace.active = null;
+  await d.view().refresh();
+  assert.ok(d.text('No note is currently open'));
+  d.app.workspace.active = d.source;
+  const wait = Promise.withResolvers();
+  d.plugin.recommendNotesUseCase.execute = () => wait.promise;
+  const refreshing = d.view().refresh();
+  assert.ok(d.text('Loading recommendations...'));
+  wait.resolve({ success: true, recommendations: [] });
+  await refreshing;
+  assert.ok(d.text('No related notes found.'));
+  assert.equal(d.text('Loading recommendations...'), undefined);
+});
+
 test('cold desktop URI opens source, pins above ranked notes and edits only after an explicit click', async () => {
   const d = dashboard();
   const { source, target, app, find, text, send, start, prompts, opened, writes } = d;
@@ -217,15 +265,18 @@ test('cold desktop URI opens source, pins above ranked notes and edits only afte
   assert.equal(prompts.length, 1);
   assert.ok(prompts[0].includes(source.body) && prompts[0].includes(target.body));
   const list = find('.pkm-recommendations-list');
+  assert.equal(find('.pkm-connection-source').hidden, false);
   assert.equal(list.children.length, 2);
-  assert.equal(list.children[0].querySelector('.pkm-dashboard-label').text, '대시보드에서 고른 후보');
+  assert.equal(list.children[0].querySelector('.pkm-dashboard-label').text, 'From dashboard');
   assert.equal(find('.pkm-recommendation-title').text, target.basename);
   assert.equal(find('.pkm-classification-badge').text, result.classification);
   assert.equal(find('.pkm-connection-reason-text').text, result.reason);
-  await text('수정').click();
+  assert.equal(text('Edit').hidden, false);
+  await text('Edit').click();
+  assert.equal(text('Edit').hidden, true);
   find('select').value = '상위 맥락';
   find('textarea').value = '직접 검토한 사유';
-  await text('적용').click();
+  await text('Apply').click();
   assert.equal(writes.length, 0);
   const process = app.vault.process;
   app.vault.process = (file, fn) => {
@@ -234,6 +285,7 @@ test('cold desktop URI opens source, pins above ranked notes and edits only afte
   };
   const button = find('.pkm-add-connection-btn');
   await Promise.all([button.click(), button.click()]);
+  assert.equal(text('Edit').hidden, true);
   assert.deepEqual(writes, [source]);
   assert.equal(source.body, 'source text\n사용자의 동시 편집\n\n### 🔗 연결된 노트\n\n- [[대상 + 10%]] • 상위 맥락 — 직접 검토한 사유\n\n### 🏷️ 관련 태그\n');
   assert.equal(target.body, 'target text');
@@ -364,8 +416,8 @@ test('failed, invalid and old fallback results cannot be written or cached and c
     assert.match(notices.at(-1), /분류와 사유를 확인/);
     assert.equal(d.writes.length, 0);
     assert.equal(service.getCacheStats().size, 0);
-    assert.ok(d.find('.pkm-connection-error'));
-    await d.text('다시 시도').click();
+    assert.equal(d.find('.pkm-connection-error').text, 'Analysis failed');
+    await d.text('Retry').click();
   }
   assert.equal(attempts, failures + 1);
   await button.click();
@@ -382,7 +434,7 @@ test('missing provider can be fixed without discarding the selected pair', async
   assert.match(notices.at(-1), /분류와 사유를 확인/);
   assert.match(d.find('.pkm-connection-error').text, /API/);
   d.plugin.connectionReasonService.setProvider({ generateCompletion: async () => ({ text: JSON.stringify(result) }) });
-  await d.text('다시 시도').click();
+  await d.text('Retry').click();
   assert.equal(d.find('.pkm-add-connection-btn').disabled, false);
 });
 
@@ -394,8 +446,8 @@ test('an automatic file-open or layout restore never starts external analysis', 
   await d.app.workspace.getLeaf().openFile(d.other);
   await tick();
   assert.equal(d.prompts.length, 0);
-  assert.ok(d.text('사유 생성'));
-  await d.text('사유 생성').click();
+  assert.ok(d.text('Generate'));
+  await d.text('Generate').click();
   assert.equal(d.prompts.length, 1);
   assert.equal(d.writes.length, 0);
 });
@@ -679,13 +731,16 @@ for (const mode of ['failure', 'offline', 'tag-only']) {
       await d.plugin.activateView();
     } else await d.send();
     const button = d.find('.pkm-add-connection-btn');
-    await d.text('직접 입력').click();
+    await d.text('Write').click();
     assert.equal(d.find('textarea').value, '');
-    await d.text('적용').click();
+    assert.equal(d.find('option').text, 'Select classification');
+    assert.equal(d.find('textarea').attr['aria-label'], 'Reason');
+    await d.text('Apply').click();
+    assert.equal(notices.at(-1), '분류와 사유를 입력하세요.');
     assert.equal(button.disabled, true);
     d.find('select').value = '비판 관점';
     d.find('textarea').value = '직접 적은 연결 사유';
-    await d.text('적용').click();
+    await d.text('Apply').click();
     assert.equal(d.writes.length, 0);
     await button.click();
     assert.equal(d.writes.length, 1);
@@ -760,7 +815,7 @@ test('releasing the pair returns to passive auto recommendations without paying'
   await d.start();
   await d.send();
   await d.app.workspace.getLeaf().openFile(d.other);
-  await d.text('고정 해제').click();
+  await d.text('Unpin').click();
   assert.ok(d.find('.pkm-connection-source').text.includes(d.other.path));
   assert.equal(d.prompts.length, 1);
 });
@@ -852,7 +907,7 @@ test('an existing link can be checked during automatic analysis without interrup
   const button = d.find('.pkm-add-connection-btn');
   await button.click();
   assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
-  assert.ok(d.find('.pkm-connection-spinner'));
+  assert.equal(d.find('.pkm-connection-spinner').text, 'Analyzing...');
   wait.resolve({ text: JSON.stringify(result) });
   await ranking;
   assert.equal(d.prompts.length, 2);
@@ -860,6 +915,7 @@ test('an existing link can be checked during automatic analysis without interrup
   assert.equal(d.find('.pkm-classification-badge').text, result.classification);
   assert.equal(d.find('.pkm-connection-reason-text').text, result.reason);
   await button.click();
+  assert.equal(button.text, '+');
   assert.equal(notices.length, 2);
   assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
   assert.equal(d.find('.pkm-classification-badge').text, result.classification);
@@ -915,7 +971,7 @@ test('analysis failure leaves the existing link notice and retry available', asy
   await d.send();
   await d.find('.pkm-add-connection-btn').click();
   assert.equal(notices.at(-1), '이미 연결된 노트입니다.');
-  assert.ok(d.text('다시 시도'));
+  assert.ok(d.text('Retry'));
   assert.equal(d.writes.length, 0);
   assert.equal(d.source.body, oldReason);
 });
@@ -949,7 +1005,7 @@ test('success waits for editor save and a second connection can immediately foll
   await tick();
   saving.resolve();
   await Promise.all([first, second]);
-  assert.deepEqual(notices, ['연결을 추가했습니다.', '연결을 추가했습니다.']);
+  assert.deepEqual(notices, [`연결 추가됨: ${d.target.basename}`, `연결 추가됨: ${d.other.basename}`]);
   assert.equal(d.source.body, view.editor.getValue());
   assert.ok(d.source.body.includes('[[' + d.target.basename + ']]'));
   assert.ok(d.source.body.includes('[[' + d.other.basename + ']]'));

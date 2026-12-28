@@ -16,6 +16,7 @@ export type StatusCallback = (status: 'ready' | 'loading' | 'error' | number) =>
 
 interface Session {
   source: NoteRef;
+  sourceLabel: HTMLElement;
   pinned?: NoteRef;
   release?: HTMLButtonElement;
   list: HTMLElement;
@@ -26,6 +27,7 @@ interface Row {
   pair: NotePair;
   detail: HTMLElement;
   button: HTMLButtonElement;
+  editButton: HTMLButtonElement;
   reasons: HTMLElement;
   busy: boolean;
   editing?: boolean;
@@ -59,11 +61,11 @@ export class RecommendationView extends ItemView {
     const header = this.contentEl.createEl('div', { cls: 'pkm-recommendations-header' });
     header.createEl('h4', { text: 'Related Notes' });
     const refresh = header.createEl('button', { cls: 'pkm-refresh-btn', text: '↻',
-      attr: { 'aria-label': '현재 노트의 추천 새로고침' } });
+      attr: { 'aria-label': 'Refresh recommendations' } });
     refresh.addEventListener('click', () => this.refresh(true));
     this.panel = this.contentEl.createEl('div', { cls: 'pkm-recommendations-content' });
     // Layout restoration alone must not initiate paid requests.
-    this.message('현재 노트의 추천을 보려면 새로고침하세요.');
+    this.message('Refresh to see recommendations.');
   }
 
   async onClose(): Promise<void> {
@@ -71,15 +73,22 @@ export class RecommendationView extends ItemView {
     this.contentEl.empty();
   }
 
-  private message(text: string): void {
-    this.panel.createEl('div', { cls: 'pkm-recommendations-message', text });
+  private message(text: string): HTMLElement {
+    return this.panel.createEl('div', { cls: 'pkm-recommendations-message', text });
+  }
+
+  updateSourceLabel(): void {
+    const session = this.current;
+    if (session) {
+      session.sourceLabel.hidden = !session.pinned && this.app.workspace.getActiveFile() === session.source.file;
+    }
   }
 
   async refresh(force = false, automatic = false): Promise<void> {
     if (this.openingPair() || (automatic && this.current?.pinned)) return;
     const file = this.app.workspace.getActiveFile();
     try {
-      if (!file) throw new NoteError('열려 있는 노트가 없습니다.');
+      if (!file) throw new NoteError('No note is currently open');
       const source = resolveNote(this.app.vault, this.settings.zettelkastenFolder, file.path);
       if (force) this.connectionReasonService?.clearCacheForSource(generateNoteId(source.path));
       const pinned = force && this.current?.source.file === file ? this.current.pinned : undefined;
@@ -88,7 +97,7 @@ export class RecommendationView extends ItemView {
     } catch (error) {
       this.current = undefined;
       this.panel.empty();
-      this.message(error instanceof NoteError ? error.message : '추천을 불러오지 못했습니다.');
+      this.message(error instanceof NoteError ? error.panelMessage : 'Failed to load recommendations');
       this.onStatusChange?.('error');
     }
   }
@@ -100,9 +109,11 @@ export class RecommendationView extends ItemView {
 
   private async display(source: NoteRef, pinned: NoteRef | undefined, explicit: boolean): Promise<void> {
     this.panel.empty();
-    this.panel.createEl('div', { cls: 'pkm-connection-source', text: '기록할 노트 · ' + source.path });
-    const session = { source, pinned, list: this.panel.createEl('ul', { cls: 'pkm-recommendations-list' }) };
+    const sourceLabel = this.panel.createEl('div', { cls: 'pkm-connection-source', text: 'Source · ' + source.path });
+    const loading = pinned ? undefined : this.message('Loading recommendations...');
+    const session = { source, sourceLabel, pinned, list: this.panel.createEl('ul', { cls: 'pkm-recommendations-list' }) };
     this.current = session;
+    this.updateSourceLabel();
     this.onStatusChange?.('loading');
 
     // The selected pair must work even without a ranking, index or matching tags.
@@ -117,7 +128,12 @@ export class RecommendationView extends ItemView {
         minScore: this.settings.minScore,
       });
       if (this.current !== session) return;
-      if (!response.success) throw new Error('Ranking unavailable');
+      loading?.remove();
+      if (!response.success) {
+        this.message(`Error: ${response.error}`);
+        this.onStatusChange?.(pinned ? 1 : 'error');
+        return;
+      }
 
       const rows: Row[] = [];
       for (const rec of response.recommendations) {
@@ -131,7 +147,7 @@ export class RecommendationView extends ItemView {
         rows.push(this.renderRow(session, target, rec));
       }
       const count = rows.length + (pinned ? 1 : 0);
-      if (!count) this.message('관련 노트를 찾지 못했습니다.');
+      if (!count) this.message('No related notes found.');
       this.onStatusChange?.(count);
       // A dashboard click requests analysis of just the selected pair.
       if (explicit && !pinned && this.connectionReasonService?.isReady()) {
@@ -142,7 +158,8 @@ export class RecommendationView extends ItemView {
       }
     } catch {
       if (this.current !== session) return;
-      this.message('다른 추천을 불러오지 못했습니다.');
+      loading?.remove();
+      this.message('Failed to load recommendations');
       this.onStatusChange?.(pinned ? 1 : 'error');
     }
   }
@@ -150,8 +167,8 @@ export class RecommendationView extends ItemView {
   private renderRow(session: Session, target: NoteRef, rec?: RecommendationItem): Row {
     const item = session.list.createEl('li', { cls: 'pkm-recommendation-item' });
     if (!rec) {
-      item.createEl('strong', { cls: 'pkm-dashboard-label', text: '대시보드에서 고른 후보' });
-      session.release = item.createEl('button', { text: '고정 해제' });
+      item.createEl('strong', { cls: 'pkm-dashboard-label', text: 'From dashboard' });
+      session.release = item.createEl('button', { text: 'Unpin' });
       session.release.addEventListener('click', () => {
         if (this.current !== session) return;
         session.pinned = undefined;
@@ -160,7 +177,7 @@ export class RecommendationView extends ItemView {
     }
     const header = item.createEl('div', { cls: 'pkm-recommendation-header' });
     const title = header.createEl('a', {
-      cls: 'pkm-recommendation-title', text: target.file.basename, attr: { title: target.path },
+      cls: 'pkm-recommendation-title', text: rec?.title ?? target.file.basename,
     });
     title.addEventListener('click', async () => {
       if (this.current !== session) return;
@@ -176,16 +193,19 @@ export class RecommendationView extends ItemView {
       header.createEl('span', { cls: 'pkm-recommendation-score pkm-score-' + level,
         text: Math.round(rec.score * 100) + '%' });
     }
-    const button = header.createEl('button', { cls: 'pkm-add-connection-btn', text: '연결',
-      attr: { 'aria-label': '연결 추가' } });
+    const button = header.createEl('button', { cls: 'pkm-add-connection-btn', text: '+',
+      attr: { 'aria-label': 'Add connection' } });
+    const editButton = header.createEl('button', { cls: 'pkm-row-action', text: 'Edit' });
+    editButton.hidden = true;
     const detail = item.createEl('div', { cls: 'pkm-recommendation-connection' });
     const reasons = item.createEl('div', { cls: 'pkm-recommendation-reasons' });
     for (const reason of rec?.reasons ?? []) {
       reasons.createEl('span', { cls: 'pkm-recommendation-reason', text: reason });
     }
-    const row: Row = { session, pair: { source: session.source, target }, button, detail, reasons,
+    const row: Row = { session, pair: { source: session.source, target }, button, editButton, detail, reasons,
       busy: false, added: false };
     button.addEventListener('click', () => this.add(row));
+    editButton.addEventListener('click', () => this.edit(row));
     this.analysisButton(row);
     return row;
   }
@@ -194,9 +214,10 @@ export class RecommendationView extends ItemView {
     row.button.disabled = !this.addConnectionUseCase;
     row.detail.empty();
     if (error) row.detail.createEl('span', { cls: 'pkm-connection-error', text: error });
-    row.detail.createEl('button', { text: error ? '다시 시도' : '사유 생성' })
+    const cls = error ? '' : 'pkm-row-action';
+    row.detail.createEl('button', { cls, text: error ? 'Retry' : 'Generate' })
       .addEventListener('click', () => this.analyze(row));
-    row.detail.createEl('button', { text: '직접 입력' })
+    row.detail.createEl('button', { cls, text: 'Write' })
       .addEventListener('click', () => this.edit(row, error));
   }
 
@@ -204,12 +225,13 @@ export class RecommendationView extends ItemView {
     if (row.session !== this.current || row.busy || row.editing || row.connection) return;
     const service = this.connectionReasonService;
     if (!service?.isReady()) {
-      this.analysisButton(row, '의미 분석 설정과 API 키를 확인하세요.');
+      this.analysisButton(row, 'Check semantic settings and API key.');
       return;
     }
     row.busy = true;
     row.detail.empty();
-    row.detail.createEl('span', { cls: 'pkm-connection-spinner', text: '분석 중...' });
+    row.detail.addClass('pkm-connection-loading');
+    row.detail.createEl('span', { cls: 'pkm-connection-spinner', text: 'Analyzing...' });
     const { source, target } = row.pair;
     const verify = () => checkPair(this.app.vault, this.settings.zettelkastenFolder, row.pair);
     try {
@@ -217,7 +239,7 @@ export class RecommendationView extends ItemView {
       const [from, to] = await Promise.all([source, target].map(ref => this.app.vault.cachedRead(ref.file)));
       if (row.session !== this.current) return;
       verify();
-      if (!from.trim() || !to.trim()) throw new NoteError('노트 본문이 비어 있습니다.');
+      if (!from.trim() || !to.trim()) throw new NoteError('Empty note.');
       const result = await service.generateConnectionReason(
         generateNoteId(source.path), source.file.basename, from,
         generateNoteId(target.path), target.file.basename, to,
@@ -233,9 +255,10 @@ export class RecommendationView extends ItemView {
       this.showReason(row);
     } catch (error) {
       if (row.session === this.current) {
-        this.analysisButton(row, error instanceof NoteError ? error.message : '분류와 사유 생성에 실패했습니다.');
+        this.analysisButton(row, error instanceof NoteError ? error.panelMessage : 'Analysis failed');
       }
     } finally {
+      row.detail.removeClass('pkm-connection-loading');
       row.busy = false;
     }
   }
@@ -252,28 +275,27 @@ export class RecommendationView extends ItemView {
       text: connection.classification });
     detail.createEl('span', { cls: 'pkm-connection-reason-text', text: connection.reason });
     row.button.disabled = row.added || !this.addConnectionUseCase;
-    if (!row.added) {
-      detail.createEl('button', { text: '수정' }).addEventListener('click', () => this.edit(row));
-    }
+    row.editButton.hidden = row.added;
   }
 
   private edit(row: Row, error?: string): void {
     const { connection, detail } = row;
     if (row.busy || row.added || row.session !== this.current) return;
     row.editing = true;
+    row.editButton.hidden = true;
     detail.empty();
     const form = detail.createEl('div', { cls: 'pkm-reason-editor' });
-    const select = form.createEl('select', { attr: { 'aria-label': '연결 분류' } });
-    if (!connection) select.createEl('option', { text: '분류 선택', attr: { value: '' } });
+    const select = form.createEl('select', { attr: { 'aria-label': 'Classification' } });
+    if (!connection) select.createEl('option', { text: 'Select classification', attr: { value: '' } });
     for (const value of ConnectionClassification.getValidTypes()) select.createEl('option', { text: value });
     select.value = connection?.classification ?? '';
     if (isWiki(this.app.vault, row.pair.source.path)) {
-      form.createEl('small', { text: '위키에는 분류를 제외하고 사유만 기록합니다.' });
+      form.createEl('small', { text: 'Wiki notes save only the reason.' });
     }
-    const input = form.createEl('textarea', { attr: { 'aria-label': '연결 사유', maxlength: '300' } });
+    const input = form.createEl('textarea', { attr: { 'aria-label': 'Reason', maxlength: '300' } });
     input.value = connection?.reason ?? '';
     row.button.disabled = true;
-    form.createEl('button', { text: '적용' }).addEventListener('click', () => {
+    form.createEl('button', { text: 'Apply' }).addEventListener('click', () => {
       if (!ConnectionClassification.isValidClassificationType(select.value) || !input.value.trim()) {
         new Notice('분류와 사유를 입력하세요.');
         return;
@@ -283,7 +305,7 @@ export class RecommendationView extends ItemView {
       row.connection = { classification: select.value, reason: input.value.trim() };
       this.showReason(row);
     });
-    form.createEl('button', { text: '취소' }).addEventListener('click', () => {
+    form.createEl('button', { text: 'Cancel' }).addEventListener('click', () => {
       row.editing = false;
       if (connection) this.showReason(row);
       else this.analysisButton(row, error);
@@ -307,10 +329,11 @@ export class RecommendationView extends ItemView {
       if ((row.added || result.alreadyExists) && row.session.pinned === row.pair.target) {
         row.session.pinned = undefined;
         if (row.session.release) row.session.release.hidden = true;
+        this.updateSourceLabel();
       }
       if (row.added) {
         row.button.addClass('pkm-add-btn-disabled');
-        row.button.setText('연결됨');
+        row.button.setText('✓');
       }
     } finally {
       row.busy = false;

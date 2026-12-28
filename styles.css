@@ -160,8 +160,7 @@
   color: var(--text-on-accent);
   border: none;
   border-radius: 4px;
-  width: auto;
-  padding: 0 7px;
+  width: 22px;
   height: 22px;
   font-size: 14px;
   font-weight: bold;
@@ -195,7 +194,6 @@
   gap: 6px;
   margin-top: 4px;
   min-height: 20px;
-  flex-wrap: wrap;
 }
 
 .pkm-connection-loading {
@@ -258,8 +256,6 @@
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.4;
-  overflow-wrap: anywhere;
-  min-width: 9em;
   flex: 1;
 }
 
@@ -268,7 +264,7 @@
   display: none;
 }
 
-.pkm-connection-source,
+.pkm-connection-source:not([hidden]),
 .pkm-dashboard-label {
   display: block;
   font-size: var(--font-ui-small);
@@ -280,10 +276,32 @@
   color: var(--text-accent);
 }
 
-.pkm-recommendation-connection button {
+/* Obsidian sets display: flex on buttons, including hidden ones. */
+.pkm-recommendation-item button[hidden] {
+  display: none;
+}
+
+.pkm-recommendation-connection button,
+.pkm-recommendation-header .pkm-row-action {
   font-size: var(--font-ui-smaller);
   padding: 2px 6px;
   height: auto;
+}
+
+/* Keep the score and + stationary when Edit appears. */
+.pkm-recommendation-header .pkm-recommendation-score,
+.pkm-recommendation-header .pkm-add-connection-btn {
+  order: 1;
+}
+
+.pkm-recommendation-connection:has(.pkm-connection-error) {
+  flex-wrap: wrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pkm-recommendation-item:not(:hover):not(:focus-within) .pkm-row-action {
+    display: none;
+  }
 }
 
 .pkm-reason-editor {

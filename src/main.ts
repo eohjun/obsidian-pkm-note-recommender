@@ -342,6 +342,9 @@ export default class PKMNoteRecommenderPlugin extends Plugin {
       return { destroy: () => { this.editors.delete(view); } };
     }));
     this.registerEvent(this.app.workspace.on('file-open', file => {
+      for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_RECOMMENDATIONS)) {
+        if (leaf.view instanceof RecommendationView) leaf.view.updateSourceLabel();
+      }
       if (this.settings.autoShowRecommendations && !this.openingPair && file &&
           file.path.startsWith(this.settings.zettelkastenFolder.replace(/\/+$/, '') + '/') &&
           file.extension === 'md' && /^\d{12}/.test(file.basename)) {
